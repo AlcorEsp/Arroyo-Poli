@@ -6,7 +6,7 @@
     <title>Arroyo-Poli · Benalmádena Multiplayer</title>
     <link rel="stylesheet" href="styles.css?v=20261231b">
     <link rel="stylesheet" href="multiplayer-styles.css?v=20261231b">
-    <link rel="stylesheet" href="visual.css?v=20261231c">
+    <link rel="stylesheet" href="visual.css?v=20261231d">
     
     <!-- Firebase SDK -->
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
@@ -122,6 +122,8 @@
             <span id="room-info">Sala: <span id="current-room-code"></span></span>
             <span id="turn-indicator"></span>
         </div>
+
+        <button type="button" class="aviso-girar" onclick="this.remove()" aria-label="Consejo: gira el móvil para ver el tablero más grande. Pulsa para cerrar el aviso">↻ Gira el móvil: tablero completo · ✕</button>
 
         <div class="juego-layout">
             <div class="col-izq">
