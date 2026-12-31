@@ -2565,7 +2565,7 @@ h2 {
 /* IDENTIDAD ARROYO-POLI */
 :root {
     --arroyo-navy: #073b4c;
-    --arroyo-sea: #0f9faa;
+    --arroyo-sea: #0b6e77;
     --arroyo-turquoise: #65d2d3;
     --arroyo-coral: #f97360;
     --arroyo-sand: #fff1cf;
@@ -2617,7 +2617,7 @@ body {
 }
 
 .cell.digital-station {
-    background: linear-gradient(135deg, #075985, #0f9faa) !important;
+    background: linear-gradient(135deg, #075985, #0b6e77) !important;
     border-color: var(--arroyo-turquoise) !important;
 }
 
@@ -2641,4 +2641,222 @@ body {
 
 .fractional-owners span {
     height: 100%;
+}
+/* ===== Popups seguros en móvil (390px) =====
+   min-width fijo ganaba a max-width:90vw y recortaba botones.
+   Con box-sizing global y min-width:0 ningún popup desborda. */
+*, *::before, *::after {
+    box-sizing: border-box;
+}
+
+#popup-carta .carta-visual,
+#popup-seleccion .seleccion-visual,
+.subasta-visual,
+.intercambio-visual,
+.cartas-visual,
+.opciones-visual,
+.renta-visual,
+.seguidores-visual,
+.logros-visual {
+    min-width: 0;
+    width: min(94vw, 600px);
+    max-width: 94vw;
+    max-height: 92dvh;
+    overflow-y: auto;
+    overflow-x: hidden;
+}
+
+.intercambio-ofertas {
+    flex-wrap: wrap;
+}
+
+.subasta-controles,
+.intercambio-controles {
+    flex-wrap: wrap;
+}
+
+.subasta-controles input {
+    min-width: 0;
+    flex: 1 1 120px;
+}
+
+@media (max-width: 480px) {
+    #popup-carta .carta-visual,
+    #popup-seleccion .seleccion-visual,
+    .subasta-visual,
+    .intercambio-visual,
+    .cartas-visual,
+    .opciones-visual,
+    .renta-visual,
+    .seguidores-visual,
+    .logros-visual {
+        padding: 16px 14px;
+    }
+}
+
+/* Formulario de intercambio (oferta real sincronizada) */
+.intercambio-destino {
+    display: block;
+    font-weight: bold;
+    color: #2c3e50;
+    margin-bottom: 10px;
+}
+.intercambio-destino select {
+    font-size: 16px;
+    padding: 8px;
+    border-radius: 6px;
+    max-width: 100%;
+}
+.intercambio-nota {
+    color: #34495e;
+    font-size: 0.92em;
+    line-height: 1.4;
+}
+.intercambio-item {
+    display: flex;
+    gap: 8px;
+    align-items: flex-start;
+    padding: 8px 6px;
+    border-bottom: 1px solid #e5e8ea;
+    cursor: pointer;
+    min-height: 44px;
+    color: #2c3e50;
+}
+.intercambio-item input[type="checkbox"] {
+    width: 22px;
+    height: 22px;
+    flex: 0 0 auto;
+    margin-top: 2px;
+}
+.intercambio-dinero {
+    display: block;
+    margin-top: 12px;
+    font-weight: bold;
+    color: #2c3e50;
+}
+.intercambio-dinero input {
+    width: 110px;
+    font-size: 16px;
+    padding: 8px;
+    border-radius: 6px;
+    border: 1px solid #95a5a6;
+}
+.intercambio-vacio {
+    color: #7f8c8d;
+    padding: 8px 0;
+}
+.intercambio-controles button {
+    min-height: 44px;
+}
+@media (max-width: 560px) {
+    .intercambio-ofertas {
+        grid-template-columns: 1fr;
+    }
+}
+
+/* Popup de propiedades e hipotecas */
+#popup-propiedades {
+    display: none;
+    position: fixed;
+    top: 0; left: 0; right: 0; bottom: 0;
+    background: rgba(0,0,0,0.7);
+    z-index: 2300;
+    align-items: center;
+    justify-content: center;
+}
+.propiedades-visual {
+    background: linear-gradient(145deg, #f5f5f5, #e8e8e8);
+    border: 4px solid #0b6e77;
+    border-radius: 15px;
+    box-shadow: 0 15px 50px rgba(0,0,0,0.4);
+    padding: 20px;
+    width: min(94vw, 600px);
+    max-height: 92dvh;
+    overflow-y: auto;
+    color: #2c3e50;
+}
+#propiedades-resumen {
+    margin-bottom: 14px;
+    line-height: 1.45;
+}
+.propiedad-fila {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    justify-content: space-between;
+    align-items: center;
+    background: #fff;
+    border: 2px solid #bdc3c7;
+    border-radius: 8px;
+    padding: 10px 12px;
+    margin-bottom: 8px;
+}
+.propiedad-acciones {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+.propiedad-acciones button {
+    min-height: 44px;
+    padding: 8px 12px;
+    border: none;
+    border-radius: 6px;
+    background: #0b6e77;
+    color: #fff;
+    font-weight: bold;
+    cursor: pointer;
+}
+.propiedad-acciones button:disabled {
+    background: #95a5a6;
+    cursor: not-allowed;
+    opacity: 0.65;
+}
+.cell.hipotecada {
+    filter: grayscale(0.85);
+}
+
+/* ===== Accesibilidad (fase 2) ===== */
+.visually-hidden {
+    position: absolute;
+    width: 1px; height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+}
+/* Objetivos táctiles de al menos 44 px */
+.action-buttons button,
+.multiplayer-btn,
+button.mazo-carta {
+    min-height: 44px;
+}
+button.mazo-carta {
+    font: inherit;
+    cursor: pointer;
+    width: 100%;
+}
+@media (max-width: 900px) {
+    .action-buttons button { min-height: 44px; }
+    .mazo-carta { height: auto; min-height: 44px; }
+}
+/* Foco visible para teclado */
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+.mazo-carta:focus-visible {
+    outline: 3px solid #f59e0b;
+    outline-offset: 2px;
+}
+/* Contraste: esquinas con texto oscuro sobre coral */
+.cell.corner { color: #3b0a12 !important; }
+/* Ficha amarilla con borde y texto oscuros */
+.player-piece.player3 {
+    border: 2px solid #713f12;
+    color: #713f12;
+}
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+    }
 }

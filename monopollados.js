@@ -1,5 +1,15 @@
 // Variables globales del juego (cargadas desde theme-config.js si está disponible)
 var THEME = window.GAME_THEME || {};
+
+// Escapa texto de usuario antes de interpolarlo en innerHTML (anti-XSS)
+function escapeHtml(valor) {
+    return String(valor === null || valor === undefined ? '' : valor)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
 var currentPlayer = 1;
 var gameState = 'setup';
 var turnPhase = 'roll';
@@ -30,12 +40,80 @@ var propiedadEnSubasta = null;
 var jugadoresSubasta = [];
 var pujadorActual = 0;
 var pujaActual = 0;
+// La subasta NO debe secuestrar currentPlayer: se guarda quién cayó en la
+// casilla (para finalizar su turno) y a quién le toca pujar.
+var subastaJugadorTurno = null;
+var turnoSubastaActual = null;
 
 // Variables para intercambio/comercio
+// ofertaIntercambio: {id, de, para, ofrece:{propiedades,dinero,cartas},
+//   pide:{propiedades,dinero,cartas}, estado, version, creadaEn, expiraEn, motivo}
+// Solo hay una oferta a la vez y quien la propone queda en pausa hasta que
+// el otro acepta/rechaza, la cancela o caduca (90 s en multijugador). Así
+// nadie más escribe estado mientras tanto y no se duplican ni pierden bienes.
 var intercambioActivo = false;
 var jugadorIntercambio1 = null;
 var jugadorIntercambio2 = null;
 var ofertaIntercambio = null;
+var intercambioDescartadoLocal = null; // "id:version" cerrado solo en este cliente
+var borradorDestinoIntercambio = null;
+
+// Control de turnos ajenos (cartas Concesión/Convenio):
+// {controladorId, objetivoId, turnosRestantes, version, creadoEn}
+// Durante el turno del objetivo decide el controlador en su cliente;
+// el objetivo no puede actuar. Se consume un turno al terminar cada
+// turno del objetivo (también si lo pierde por carta).
+var controlTurnos = null;
+
+// ¿Qué jugador soy en este cliente? En local (hotseat) el de turno;
+// en multijugador lo dice multiplayer-firebase.js.
+function idJugadorLocal() {
+    if (typeof window.miIdJugadorEnPartidaMP === 'function') {
+        return window.miIdJugadorEnPartidaMP();
+    }
+    return currentPlayer;
+}
+function esMultijugador() {
+    return typeof window.miIdJugadorEnPartidaMP === 'function' &&
+        window.miIdJugadorEnPartidaMP() !== null;
+}
+// Control vigente sobre un jugador cuyo turno está en curso ahora
+function controlActivoPara(playerId) {
+    return Boolean(controlTurnos && controlTurnos.objetivoId === playerId &&
+        controlTurnos.turnosRestantes > 0 && currentPlayer === playerId);
+}
+// ¿Puedo actuar en este cliente en nombre de este jugador?
+function esActorLocalDe(playerId) {
+    if (!playerId) return false;
+    if (typeof window.miIdJugadorEnPartidaMP === 'function') {
+        var miId = window.miIdJugadorEnPartidaMP();
+        if (miId === null) return playerId === currentPlayer;
+        if (controlActivoPara(playerId)) {
+            return controlTurnos.controladorId === miId;
+        }
+        return miId === playerId;
+    }
+    return playerId === currentPlayer;
+}
+function intercambioPendiente() {
+    return Boolean(ofertaIntercambio && ofertaIntercambio.estado === 'pendiente');
+}
+// Quien propone no puede seguir jugando hasta que la oferta se resuelva
+function accionBloqueadaPorIntercambio() {
+    return intercambioPendiente() && ofertaIntercambio.de === currentPlayer;
+}
+function consumirTurnoControlado(playerId) {
+    if (!controlTurnos || controlTurnos.objetivoId !== playerId) return;
+    controlTurnos.turnosRestantes--;
+    controlTurnos.version = (controlTurnos.version || 1) + 1;
+    if (controlTurnos.turnosRestantes <= 0) {
+        addLogEntry('🎮 Fin del control de turnos sobre ' +
+            (players[playerId - 1] ? players[playerId - 1].name : 'jugador'));
+        // Se deja la lápida (turnosRestantes 0, versión mayor) en vez de
+        // null: así una foto obsoleta no resucita el control al sincronizar
+        controlTurnos.turnosRestantes = 0;
+    }
+}
 
 // Variables para cartas guardables
 var cartasEspecialesGuardadas = {}; // {jugadorId: [cartas]}
@@ -45,6 +123,7 @@ var proteccionesActivas = {}; // {jugadorId: {tipo: 'negativas', cantidad: 2}}
 
 // Variables para popup de renta
 var rentaPendiente = null;
+var impuestoPendienteTrasHipoteca = null;
 
 // Variables para sistema de deudas
 var deudasPendientes = {}; // {jugadorId: [{acreedor: jugadorId, cantidad: amount, concepto: string}]}
@@ -360,12 +439,12 @@ function generatePlayerInputs(count) {
     for (var i = 1; i <= count; i++) {
         html += '<div class="player-input">';
         html += '<div class="player-number player' + i + '-color">' + i + '</div>';
-        html += '<input type="text" class="player-name-input" id="player' + i + '-name" placeholder="Nombre del Jugador ' + i + '" value="' + defaultNames[i-1] + '">';
+        html += '<input type="text" class="player-name-input" id="player' + i + '-name" placeholder="Nombre del Jugador ' + i + '" value="' + escapeHtml(defaultNames[i-1]) + '">';
         html += '<div class="avatar-selector">';
         
         for (var j = 0; j < playerAvatars.length; j++) {
             var selected = j === (i-1) ? 'selected' : '';
-            html += '<button class="avatar-btn ' + selected + '" onclick="selectAvatar(' + i + ', \'' + playerAvatars[j] + '\', this)">' + playerAvatars[j] + '</button>';
+            html += '<button class="avatar-btn ' + selected + '" onclick="selectAvatar(' + i + ', \'' + escapeHtml(playerAvatars[j]) + '\', this)">' + escapeHtml(playerAvatars[j]) + '</button>';
         }
         
         html += '</div></div>';
@@ -450,6 +529,10 @@ function startGame() {
 // FUNCIONES PRINCIPALES DEL JUEGO
 function rollDice() {
     if (gameState !== 'playing' || turnPhase !== 'roll' || players[currentPlayer-1].bankrupt) return;
+    if (accionBloqueadaPorIntercambio()) {
+        addLogEntry('🔄 Espera a que se resuelva tu oferta de intercambio (o cancélala)');
+        return;
+    }
     
     var player = players[currentPlayer - 1];
     
@@ -520,6 +603,21 @@ function finalizarTurnoAutomatico(delayMs) {
         var player = players[currentPlayer - 1];
         if (!player) return;
 
+        // Si el jugador quedó eliminado en su turno, no puede tirar por dobles
+        if (player.bankrupt) {
+            debeSeguitTirando = false;
+            doblesConsecutivos = 0;
+            nextPlayer();
+            return;
+        }
+
+        // Tirada extra comprada con prestigio
+        if (!debeSeguitTirando && player.tiradasExtra > 0 && !player.inJail) {
+            player.tiradasExtra--;
+            debeSeguitTirando = true;
+            addLogEntry('📈 ' + player.name + ' usa su tirada extra de prestigio');
+        }
+
         // Si sacó dobles y no está en la cárcel, vuelve a tirar el mismo jugador
         if (debeSeguitTirando && !player.inJail && doblesConsecutivos < 3) {
             turnPhase = 'roll';
@@ -540,12 +638,19 @@ function finalizarTurnoAutomatico(delayMs) {
 
 function nextPlayer() {
     if (gameState !== 'playing') return;
-    
+    if (accionBloqueadaPorIntercambio()) {
+        addLogEntry('🔄 No puedes pasar turno con una oferta de intercambio pendiente');
+        return;
+    }
     // Verificar si el jugador actual debe seguir tirando por dobles
     if (debeSeguitTirando) {
         addLogEntry('❌ ' + players[currentPlayer-1].name + ' debe seguir tirando por haber sacado dobles');
         return;
     }
+
+    // Termina el turno del jugador saliente: si estaba controlado, se
+    // consume uno de los turnos de control
+    consumirTurnoControlado(currentPlayer);
     
     // Limpiar el estado anterior
     var cells = document.querySelectorAll('.cell');
@@ -558,12 +663,29 @@ function nextPlayer() {
     debeSeguitTirando = false;
     lastRoll = 0;
     
+    // Avanzar saltando eliminados y a quien pierda turno por carta
+    var intentos = 0;
     do {
         currentPlayer = (currentPlayer % players.length) + 1;
-    } while (players[currentPlayer - 1].bankrupt && !allPlayersExceptOneBankrupt());
+        intentos++;
+        var candidato = players[currentPlayer - 1];
+        if (!candidato.bankrupt && candidato.pierdeTurnos > 0 && !allPlayersExceptOneBankrupt()) {
+            candidato.pierdeTurnos--;
+            addLogEntry('⏸️ ' + candidato.name + ' pierde este turno');
+            // Un turno perdido también consume el control sobre él
+            consumirTurnoControlado(candidato.id);
+            continue;
+        }
+        if (!candidato.bankrupt) break;
+    } while (intentos <= players.length * 3 && !allPlayersExceptOneBankrupt());
     
     // Incrementar contador de turnos para el nuevo jugador
     players[currentPlayer - 1].turnsPlayed = (players[currentPlayer - 1].turnsPlayed || 0) + 1;
+    var jugadorEntrante = players[currentPlayer - 1];
+    if (jugadorEntrante.turnosAlquilerDoble > 0) jugadorEntrante.turnosAlquilerDoble--;
+    if (jugadorEntrante.sinCobrarAlquilerTurnos > 0) jugadorEntrante.sinCobrarAlquilerTurnos--;
+    if (jugadorEntrante.inmunePerderPropiedades > 0) jugadorEntrante.inmunePerderPropiedades--;
+    if (jugadorEntrante.proteccionAlquilerTurnos > 0) jugadorEntrante.proteccionAlquilerTurnos--;
     
     turnPhase = 'roll';
     document.getElementById('roll-btn').disabled = false;
@@ -579,7 +701,7 @@ function nextPlayer() {
 }
 
 function buyProperty() {
-    if (gameState !== 'playing') return;
+    if (gameState !== 'playing' || accionBloqueadaPorIntercambio()) return;
     
     var player = players[currentPlayer - 1];
     if (!Array.isArray(player.properties)) player.properties = [];
@@ -593,8 +715,10 @@ function buyProperty() {
         return;
     }
     
-    if (cellData.type === 'property' && !cellData.owner && player.money >= cellData.price) {
-        player.money -= cellData.price;
+    var precioCompra = precioConDescuento(player, cellData.price || 0);
+    if (cellData.type === 'property' && !cellData.owner && player.money >= precioCompra) {
+        player.money -= precioCompra;
+        consumirDescuento(player, cellData.price, precioCompra);
         player.properties.push(player.position);
         cellData.owner = player.id;
         cellData.constructions = 0;
@@ -606,7 +730,7 @@ function buyProperty() {
         }
         
         var zone = zoneData[cellData.zone];
-        addLogEntry('🏠 ' + player.name + ' compró ' + cellData.name + ' por €' + cellData.price);
+        addLogEntry('🏠 ' + player.name + ' compró ' + cellData.name + ' por €' + precioCompra);
         if (zone) {
             addLogEntry('💡 Zona ' + cellData.zone + ': mejora cuesta €' + zone.mentorCost + ', renta €' + zone.mentorRent);
         }
@@ -621,6 +745,7 @@ function buyProperty() {
         playSound('good', 'buyProperty');
         
         verificarMonopolio(cellData.zone, player.id);
+        checkWinCondition();
         updateCellDisplay(player.position);
         updatePlayerDisplay();
         cerrarOpcionesCasilla();
@@ -649,9 +774,58 @@ function porcentajeDisponible(cellData) {
     return Math.max(0, 100 - vendido);
 }
 
+// Reparte una cantidad entre copropietarios sin crear ni perder dinero
+// por redondeo (antes €10 entre 4×25% pagaba €12)
+function repartirCantidadEntreCopropietarios(cantidad, participaciones) {
+    var ids = Object.keys(participaciones);
+    var totalPorcentaje = ids.reduce(function(t, id) { return t + (Number(participaciones[id]) || 0); }, 0);
+    var reparto = {};
+    if (!ids.length || totalPorcentaje <= 0 || cantidad <= 0) return reparto;
+    var asignado = 0;
+    var restos = ids.map(function(id) {
+        var exacto = cantidad * (Number(participaciones[id]) || 0) / totalPorcentaje;
+        reparto[id] = Math.floor(exacto);
+        asignado += reparto[id];
+        return { id: id, resto: exacto - reparto[id] };
+    });
+    restos.sort(function(a, b) { return b.resto - a.resto; });
+    var sobrante = cantidad - asignado;
+    for (var i = 0; sobrante > 0 && i < restos.length; i++, sobrante--) {
+        reparto[restos[i].id]++;
+    }
+    return reparto;
+}
+
+// Tras tocar participaciones, owner = mayor copropietario (o null)
+function recalcularOwnerFraccionada(cellData) {
+    if (!cellData.fractional) return;
+    var participaciones = getParticipaciones(cellData);
+    var ids = Object.keys(participaciones).filter(function(id) { return participaciones[id] > 0; });
+    ids.forEach(function(id) { if (!(participaciones[id] > 0)) delete participaciones[id]; });
+    if (!ids.length) {
+        cellData.owner = null;
+        return;
+    }
+    ids.sort(function(a, b) { return participaciones[b] - participaciones[a]; });
+    cellData.owner = Number(ids[0]);
+}
+
 function valorPropiedadParaJugador(cellData, playerId) {
     if (!cellData.fractional) return cellData.price || 0;
     return Math.round((cellData.price || 0) * (Number(getParticipaciones(cellData)[playerId]) || 0) / 100);
+}
+
+// Descuento de prestigio: 10% en la próxima compra (propiedad,
+// participación o estación); se consume solo si la compra se hace
+function precioConDescuento(player, precio) {
+    return player.descuentoPropiedad
+        ? Math.round(precio * (1 - player.descuentoPropiedad)) : precio;
+}
+function consumirDescuento(player, precioOriginal, precioPagado) {
+    if (player.descuentoPropiedad && precioPagado < precioOriginal) {
+        player.descuentoPropiedad = 0;
+        addLogEntry('📈 ' + player.name + ' usó su descuento de prestigio');
+    }
 }
 
 function comprarParticipacion(position, player) {
@@ -664,7 +838,8 @@ function comprarParticipacion(position, player) {
         return false;
     }
 
-    var coste = Math.round(cellData.price * porcentaje / 100);
+    var costeOriginal = Math.round(cellData.price * porcentaje / 100);
+    var coste = precioConDescuento(player, costeOriginal);
     if (player.money < coste) {
         addLogEntry('❌ Necesitas €' + coste + ' para comprar el ' + porcentaje + '% de ' + cellData.name);
         return false;
@@ -672,6 +847,7 @@ function comprarParticipacion(position, player) {
 
     var participaciones = getParticipaciones(cellData);
     player.money -= coste;
+    consumirDescuento(player, costeOriginal, coste);
     participaciones[player.id] = (Number(participaciones[player.id]) || 0) + porcentaje;
     if (!cellData.owner) cellData.owner = player.id;
     if (player.properties.indexOf(position) === -1) player.properties.push(position);
@@ -683,12 +859,16 @@ function comprarParticipacion(position, player) {
 }
 
 function buildConstruction() {
-    if (gameState !== 'playing') return;
+    if (gameState !== 'playing' || accionBloqueadaPorIntercambio()) return;
     
     var player = players[currentPlayer - 1];
     var cellData = boardCells[player.position];
     
     var controlCompleto = !cellData.fractional || getParticipaciones(cellData)[player.id] === 100;
+    if (cellData.hipotecada) {
+        addLogEntry('🏦 No se puede construir en una propiedad hipotecada');
+        return;
+    }
     if (cellData.type === 'property' && cellData.owner === player.id && cellData.zone && controlCompleto) {
         var zone = zoneData[cellData.zone];
         var currentConstructions = cellData.constructions || 0;
@@ -742,53 +922,276 @@ function buildConstruction() {
 
 
 
-function showPlayerProperties() {
+// ===== HIPOTECAS Y VENTA DE MEJORAS =====
+// Hipotecar da el 50% del precio; deshipotecar cuesta ese importe +10%
+// de interés. Mientras está hipotecada no cobra alquiler ni se puede
+// construir en ella. Con mejoras no se puede hipotecar: primero se
+// venden (mitad de su coste). El Parque solo se hipoteca con el 100%.
+
+function valorHipoteca(cellData) {
+    return Math.floor((cellData.price || 0) / 2);
+}
+function costeDeshipoteca(cellData) {
+    // *11/10 y no *1.1: 110*1.1 = 121.00000000000001 y ceil cobraba €122
+    return Math.ceil(valorHipoteca(cellData) * 11 / 10);
+}
+// Gestionar bienes solo en el turno del dueño y desde el cliente que
+// actúa por él (él mismo o quien controla su turno), sin oferta pendiente
+function puedeGestionarPropiedades(playerId) {
+    return gameState === 'playing' && playerId === currentPlayer &&
+        esActorLocalDe(playerId) && !intercambioPendiente() && !subastaActiva;
+}
+function esPropiedadGestionable(cellData, playerId) {
+    if (!cellData || cellData.owner !== playerId) return false;
+    if (cellData.fractional && getParticipaciones(cellData)[playerId] !== 100) {
+        return false;
+    }
+    return cellData.type === 'property' || cellData.type === 'digital-station';
+}
+function recalcularConstruccionesJugador(playerId) {
+    var player = players[playerId - 1];
+    if (!player) return;
+    player.constructions = (player.properties || []).reduce(function(total, pos) {
+        return total + ((boardCells[pos] && boardCells[pos].constructions) || 0);
+    }, 0);
+}
+function refrescarTrasGestion(posicion) {
+    if (posicion !== undefined && posicion !== null) updateCellDisplay(posicion);
+    updatePlayerDisplay();
+    var popup = document.getElementById('popup-propiedades');
+    if (popup && popup.style.display !== 'none') showPlayerProperties();
+}
+
+function hipotecarPropiedad(posicion) {
     var player = players[currentPlayer - 1];
-    if (!Array.isArray(player.properties)) player.properties = [];
-    var propertiesText = '📊 PROPIEDADES DE ' + player.name.toUpperCase() + ':\n\n';
-    
-    if (player.properties.length === 0) {
-        propertiesText += '❌ No tienes propiedades\n';
-    } else {
-        for (var i = 0; i < player.properties.length; i++) {
-            var index = player.properties[i];
-            var cellData = boardCells[index];
-            var zone = zoneData[cellData.zone];
-            var constructions = cellData.constructions || 0;
-            
-            propertiesText += '🏠 ' + cellData.name + '\n';
-            if (cellData.fractional) {
-                propertiesText += '   🌳 Participación: ' + (getParticipaciones(cellData)[player.id] || 0) + '%\n';
-            }
-            propertiesText += '   💰 Valor: €' + valorPropiedadParaJugador(cellData, player.id) + '\n';
-            propertiesText += '   🏗️ Construcciones: ' + constructions;
-            
-            if (constructions === 4) {
-                propertiesText += ' (⭐ Complejo premium - Renta: €' + (zone ? zone.maxRent : 0) + ')';
-            } else if (constructions > 0) {
-                propertiesText += ' (Renta: €' + (zone ? zone.mentorRent * constructions : 0) + ')';
-            }
-            propertiesText += '\n';
-            
-            if (zone && constructions < 4) {
-                propertiesText += '   💡 Próxima mejora: €' + zone.mentorCost + '\n';
-            }
-            propertiesText += '\n';
+    var cellData = boardCells[posicion];
+    if (!puedeGestionarPropiedades(currentPlayer) ||
+            !esPropiedadGestionable(cellData, currentPlayer)) {
+        addLogEntry('🏦 Solo puedes hipotecar tus propiedades completas en tu turno');
+        return;
+    }
+    if (cellData.hipotecada) {
+        addLogEntry('🏦 ' + cellData.name + ' ya está hipotecada');
+        return;
+    }
+    if ((cellData.constructions || 0) > 0) {
+        addLogEntry('🏦 Vende primero las mejoras de ' + cellData.name);
+        return;
+    }
+    var valor = valorHipoteca(cellData);
+    cellData.hipotecada = true;
+    player.money += valor;
+    addLogEntry('🏦 ' + player.name + ' hipotecó ' + cellData.name +
+        ' por €' + valor + ' (deshipotecar: €' + costeDeshipoteca(cellData) + ')');
+    pagarDeudas(player.id);
+    refrescarTrasGestion(posicion);
+}
+
+function deshipotecarPropiedad(posicion) {
+    var player = players[currentPlayer - 1];
+    var cellData = boardCells[posicion];
+    if (!puedeGestionarPropiedades(currentPlayer) ||
+            !esPropiedadGestionable(cellData, currentPlayer) ||
+            !cellData.hipotecada) {
+        return;
+    }
+    var coste = costeDeshipoteca(cellData);
+    if (player.money < coste) {
+        addLogEntry('🏦 Necesitas €' + coste + ' para deshipotecar ' + cellData.name);
+        return;
+    }
+    player.money -= coste;
+    cellData.hipotecada = false;
+    addLogEntry('🏦 ' + player.name + ' deshipotecó ' + cellData.name +
+        ' por €' + coste + ' (con interés del 10%)');
+    refrescarTrasGestion(posicion);
+}
+
+function venderConstrucciones(posicion) {
+    var player = players[currentPlayer - 1];
+    var cellData = boardCells[posicion];
+    if (!puedeGestionarPropiedades(currentPlayer) ||
+            !esPropiedadGestionable(cellData, currentPlayer) ||
+            !(cellData.constructions > 0) || !cellData.zone ||
+            !zoneData[cellData.zone]) {
+        return;
+    }
+    var mejoras = cellData.constructions;
+    var reembolso = Math.floor(mejoras * zoneData[cellData.zone].mentorCost / 2);
+    // Devolver el suministro: con complejo premium (4) solo vuelve el
+    // hotel; las casas ya volvieron al construirlo
+    if (mejoras === 4) liberarConstruccion('hotel', 1);
+    else liberarConstruccion('casa', mejoras);
+    cellData.constructions = 0;
+    player.money += reembolso;
+    recalcularConstruccionesJugador(player.id);
+    addLogEntry('🏗️ ' + player.name + ' vendió las mejoras de ' + cellData.name +
+        ' por €' + reembolso);
+    pagarDeudas(player.id);
+    refrescarTrasGestion(posicion);
+}
+
+function cerrarPropiedades() {
+    document.getElementById('popup-propiedades').style.display = 'none';
+    // Si veníamos del popup de renta a hipotecar para pagar, volver a él
+    // con el botón actualizado según el dinero nuevo
+    if (rentaPendiente) {
+        mostrarPopupRenta(rentaPendiente.player, rentaPendiente.owner,
+            rentaPendiente.cellData, rentaPendiente.rent);
+    } else if (impuestoPendienteTrasHipoteca) {
+        var pendiente = impuestoPendienteTrasHipoteca;
+        impuestoPendienteTrasHipoteca = null;
+        mostrarPopupImpuesto(pendiente.player, pendiente.cellData);
+    }
+}
+
+
+// Alquiler que cobra hoy una propiedad (para su tarjeta de título)
+function alquilerActual(cellData, posicion, playerId) {
+    if (!cellData || cellData.hipotecada) return 0;
+    if (cellData.type === 'digital-station') {
+        var estaciones = boardCells.filter(function(c) {
+            return c.type === 'digital-station' && c.owner === cellData.owner;
+        }).length;
+        var datos = (window.GAME_THEME && window.GAME_THEME.digitalStationData) ||
+            { baseRent: [25, 50, 100, 200] };
+        return datos.baseRent[Math.max(0, Math.min(3, estaciones - 1))] || 0;
+    }
+    var renta = calculateRent(cellData, posicion);
+    if (cellData.fractional) {
+        renta = Math.round(renta *
+            (Number(getParticipaciones(cellData)[playerId]) || 0) / 100);
+    }
+    return renta;
+}
+// Piezas físicas en miniatura para la tarjeta de título
+function piezasTituloHtml(cellData, playerId) {
+    if (cellData.fractional) {
+        var pct = Number(getParticipaciones(cellData)[playerId]) || 0;
+        var cuartos = '';
+        for (var i = 0; i < 4; i++) {
+            cuartos += '<span class="cuarto-parque' +
+                (i < Math.round(pct / 25) ? '' : ' libre') + '"' +
+                (i < Math.round(pct / 25)
+                    ? ' style="background:' + getPlayerColor(playerId) + '"' : '') +
+                '></span>';
         }
+        return '<span class="cuartos-parque titulo-cuartos">' + cuartos +
+            '</span> 🌳 ' + pct + '% del Parque';
     }
-    
-    var totalValue = 0;
-    for (var i = 0; i < player.properties.length; i++) {
-        totalValue += valorPropiedadParaJugador(boardCells[player.properties[i]], player.id);
+    var constructions = cellData.constructions || 0;
+    if (constructions >= 4) {
+        return '<span class="pieza-hotel">H</span> Hotel';
     }
-    
-    propertiesText += '📈 RESUMEN:\n';
-    propertiesText += '💰 Dinero en efectivo: €' + player.money + '\n';
-    propertiesText += '🏠 Valor en propiedades: €' + totalValue + '\n';
-    propertiesText += '📊 Patrimonio total: €' + (player.money + totalValue) + '\n';
-    propertiesText += '🏗️ Total construcciones: ' + player.constructions;
-    
-    alert(propertiesText);
+    if (constructions > 0) {
+        var casitas = '';
+        for (var c = 0; c < constructions; c++) {
+            casitas += '<span class="casita"></span>';
+        }
+        return '<span class="casitas">' + casitas + '</span> ' +
+            constructions + ' casa(s)';
+    }
+    return cellData.type === 'digital-station'
+        ? '🚆 Estación' : 'Sin construir';
+}
+
+function showPlayerProperties() {
+    var miId = idJugadorLocal() || currentPlayer;
+    var player = players[miId - 1] || players[currentPlayer - 1];
+    if (!player) return;
+    if (!Array.isArray(player.properties)) player.properties = [];
+    var gestionable = puedeGestionarPropiedades(player.id);
+    var popup = document.getElementById('popup-propiedades');
+    var resumen = document.getElementById('propiedades-resumen');
+    var lista = document.getElementById('propiedades-lista');
+    document.getElementById('propiedades-titulo').textContent =
+        '📊 PROPIEDADES DE ' + player.name.toUpperCase();
+
+    var totalValor = 0;
+    player.properties.forEach(function(pos) {
+        totalValor += valorPropiedadParaJugador(boardCells[pos], player.id);
+    });
+    var totalDeudas = (deudasPendientes[player.id] || []).reduce(function(t, d) {
+        return t + d.cantidad;
+    }, 0);
+    resumen.innerHTML =
+        '💰 Efectivo: €' + player.money +
+        ' · 🏠 Valor en propiedades: €' + totalValor +
+        ' · 📊 Patrimonio: €' + (player.money + totalValor) +
+        (totalDeudas ? ' · 💳 Deudas: €' + totalDeudas : '') +
+        '<br><small>🏦 Hipotecar da el 50% del precio; deshipotecar cuesta ' +
+        'ese importe +10%. Hipotecada no cobra alquiler. Vender mejoras ' +
+        'devuelve la mitad de su coste.' +
+        (gestionable ? '' : ' Solo puedes gestionarlas en tu turno.') + '</small>';
+
+    lista.innerHTML = '';
+    if (!player.properties.length) {
+        lista.innerHTML = '<div class="intercambio-vacio">Sin propiedades todavía</div>';
+    }
+    player.properties.forEach(function(pos) {
+        var cellData = boardCells[pos];
+        if (!cellData) return;
+        var fila = document.createElement('div');
+        fila.className = 'propiedad-fila titulo-propiedad' +
+            (cellData.hipotecada ? ' titulo-hipotecada' : '');
+        // Tarjeta de título física: franja de la zona, nombre, alquiler
+        // y estado con sus piezas (casitas/hotel/participación)
+        var franja = document.createElement('div');
+        franja.className = 'titulo-franja';
+        franja.style.background = colorZona(cellData);
+        franja.textContent = cellData.type === 'digital-station'
+            ? '🚆 CERCANÍAS'
+            : String(cellData.zone || '').toUpperCase();
+        fila.appendChild(franja);
+        var alquiler = alquilerActual(cellData, pos, player.id);
+        var detalle = '💰 Valor €' + valorPropiedadParaJugador(cellData, player.id) +
+            ' · Alquiler ' + (cellData.hipotecada ? '€0 (hipotecada)' : '€' + alquiler);
+        var info = document.createElement('div');
+        info.className = 'propiedad-info';
+        info.innerHTML = '<strong>' + escapeHtml(cellData.name) + '</strong><br>' +
+            escapeHtml(detalle) +
+            '<span class="titulo-piezas">' + piezasTituloHtml(cellData, player.id) + '</span>' +
+            (cellData.hipotecada
+                ? '<span class="sello-hipoteca titulo-sello">HIPOTECADA</span>' : '');
+        fila.appendChild(info);
+
+        var acciones = document.createElement('div');
+        acciones.className = 'propiedad-acciones';
+        function botonAccion(texto, accion, habilitado, titulo) {
+            var btn = document.createElement('button');
+            btn.type = 'button';
+            btn.textContent = texto;
+            btn.disabled = !habilitado;
+            if (titulo) btn.title = titulo;
+            btn.onclick = function() { accion(pos); };
+            acciones.appendChild(btn);
+        }
+        var completa = esPropiedadGestionable(cellData, player.id);
+        if (cellData.constructions > 0 && cellData.zone && zoneData[cellData.zone]) {
+            var reembolso = Math.floor(
+                cellData.constructions * zoneData[cellData.zone].mentorCost / 2);
+            botonAccion('🏗️ Vender mejoras (€' + reembolso + ')',
+                venderConstrucciones, gestionable && completa);
+        }
+        if (cellData.hipotecada) {
+            botonAccion('🏦 Deshipotecar (€' + costeDeshipoteca(cellData) + ')',
+                deshipotecarPropiedad,
+                gestionable && completa && player.money >= costeDeshipoteca(cellData),
+                player.money < costeDeshipoteca(cellData)
+                    ? 'No tienes dinero suficiente' : '');
+        } else {
+            var puedeHipotecar = gestionable && completa &&
+                !(cellData.constructions > 0);
+            botonAccion('🏦 Hipotecar (€' + valorHipoteca(cellData) + ')',
+                hipotecarPropiedad, puedeHipotecar,
+                !completa ? 'Necesitas el 100% de la propiedad'
+                    : (cellData.constructions > 0
+                        ? 'Vende primero las mejoras' : ''));
+        }
+        fila.appendChild(acciones);
+        lista.appendChild(fila);
+    });
+    popup.style.display = 'flex';
 }
 
 function endGame() {
@@ -828,8 +1231,10 @@ function endGame() {
     }
 }
 
+
 function hideCard() {
-    document.getElementById('card-display').style.display = 'none';
+    var el = document.getElementById('card-display');
+    if (el) el.style.display = 'none';
 }
 
 function handleCellClick(index) {
@@ -840,7 +1245,7 @@ function handleCellClick(index) {
 }
 
 function showRules() {
-    var rules = '🎮 REGLAS DE ARROYO-POLI\n\n🎯 OBJETIVO:\n- Ser el último jugador sin bancarrota\n- O reunir Castillo de Colomares e Higuerón Resort\n\n💰 ECONOMÍA:\n- Empiezas con €2500\n- Ganas €500 al completar una vuelta\n\n🏗️ MEJORAS:\n- Compra lugares para cobrar alquiler\n- Construye mejoras para aumentar la renta\n- 4 mejoras alcanzan la renta máxima\n\n🌳 PARQUE DE LA PALOMA:\n- Se compra en participaciones del 25%\n- Hasta cuatro jugadores pueden compartirlo\n- El alquiler se reparte de forma proporcional\n\n🏆 ZONAS:\n- Poseer una zona completa duplica el alquiler base\n\n🚆 CERCANÍAS:\n- Las cuatro estaciones se compran por separado\n- Alquiler escalado: 1=€25, 2=€50, 3=€100, 4=€200\n\n🔨 SUBASTAS:\n- Puedes subastar las propiedades que no compres\n\n🏛️ RETENCIÓN MUNICIPAL:\n- Sales con dobles, después de 3 turnos o pagando €50\n\n🔄 INTERCAMBIO:\n- Intercambia propiedades, dinero y cartas\n\n🃏 CARTAS:\n- Hay una casilla BRISA DEL MAR y una LEVANTE Y OBRAS\n\n💀 BANCARROTA:\n- Si no puedes pagar, se crea una deuda\n- 3 bancarrotas eliminan al jugador\n\n⌨️ ATAJOS:\n- ESPACIO: Tirar dados\n- ENTER: Siguiente jugador';
+    var rules = '🎮 REGLAS DE ARROYO-POLI\n\n🎯 OBJETIVO:\n- Ser el último jugador sin bancarrota\n- O reunir Castillo de Colomares e Higuerón Resort\n\n💰 ECONOMÍA:\n- Empiezas con €2500\n- Ganas €500 al completar una vuelta\n\n🏗️ MEJORAS:\n- Compra lugares para cobrar alquiler\n- Construye mejoras para aumentar la renta\n- 4 mejoras alcanzan la renta máxima\n\n🌳 PARQUE DE LA PALOMA:\n- Se compra en participaciones del 25%\n- Hasta cuatro jugadores pueden compartirlo\n- El alquiler se reparte de forma proporcional\n\n🏆 ZONAS:\n- Poseer una zona completa duplica el alquiler base\n\n🚆 CERCANÍAS:\n- Las cuatro estaciones se compran por separado\n- Alquiler escalado: 1=€25, 2=€50, 3=€100, 4=€200\n\n🔨 SUBASTAS:\n- Puedes subastar las propiedades que no compres\n\n🏛️ RETENCIÓN MUNICIPAL:\n- Sales con dobles, después de 3 turnos o pagando €50\n\n🔄 INTERCAMBIO:\n- En tu turno propón propiedades, dinero y cartas; el otro acepta o rechaza\n- Tu turno queda en pausa hasta que responda\n\n🏦 HIPOTECAS:\n- Hipotecar da el 50% del precio y deja de cobrar alquiler\n- Deshipotecar cuesta ese importe +10% de interés\n- Vende las mejoras (mitad de su coste) antes de hipotecar\n\n🎮 CONTROL DE TURNOS:\n- Convenio/Concesión: decides en el/los próximo(s) turno(s) de otro jugador\n\n🃏 CARTAS:\n- Hay una casilla BRISA DEL MAR y una LEVANTE Y OBRAS\n\n💀 BANCARROTA:\n- Si no puedes pagar, se crea una deuda\n- 3 bancarrotas eliminan al jugador\n\n⌨️ ATAJOS:\n- ESPACIO: Tirar dados\n- ENTER: Siguiente jugador';
     
     alert(rules);
 }
@@ -888,74 +1293,182 @@ function calculateRent(cellData, position) {
     }
 }
 
+// ===== PIEZAS FÍSICAS DE COMPRA (como en el juego de mesa) =====
+// Al comprar se coloca sobre la casilla la pieza del propietario (disco
+// de su color con su avatar), las casitas verdes / el hotel rojo al
+// construir, los cuartos de colores en el Parque y el sello de
+// hipotecada. Todo sale del estado ya sincronizado (owner,
+// constructions, shareOwners, hipotecada), así que se ve igual en
+// todos los clientes y al recargar, sin tocar reglas ni red.
+var COLORES_ZONA = {
+    arroyo: '#7fc8bc', centro: '#f2a65a', costa: '#3aa7c9',
+    marina: '#3586a6', parques: '#5da84e', hoteles: '#e6a23c',
+    sierra: '#a9714b', monumentos: '#b678c4', exclusiva: '#073b4c'
+};
+function colorZona(cellData) {
+    if (cellData.type === 'digital-station') return '#075985';
+    return COLORES_ZONA[cellData.zone] || '#0b6e77';
+}
+function avatarJugador(playerId) {
+    var p = players && players[playerId - 1];
+    if (!p || !p.name) return '👤';
+    var espacio = p.name.indexOf(' ');
+    return espacio > 0 ? p.name.substring(0, espacio) : '👤';
+}
+function nombreJugador(playerId) {
+    var p = players && players[playerId - 1];
+    return p ? p.name : ('Jugador ' + playerId);
+}
+// Firma del estado físico: si no cambia, no se redibuja (y la
+// animación de colocación no se repite en cada refresco)
+var firmaFisicaPrevia = {};
+function firmaFisica(cellData) {
+    var shares = cellData.fractional
+        ? Object.keys(getParticipaciones(cellData)).sort().map(function(id) {
+            return id + ':' + cellData.shareOwners[id];
+        }).join(',')
+        : '';
+    return [cellData.owner || 0, cellData.constructions || 0,
+        cellData.hipotecada ? 1 : 0, shares].join('|');
+}
+
 function updateCellDisplay(position) {
     var cell = document.querySelector('[data-index="' + position + '"]');
     var cellData = boardCells[position];
     if (!cell || !cellData) return;
 
-    // Limpiar clases de dueño anteriores
     cell.classList.remove('property-owned');
     cell.classList.toggle('fractional-property', Boolean(cellData.fractional));
+    cell.classList.toggle('hipotecada', Boolean(cellData.hipotecada));
     for (var p = 1; p <= 6; p++) {
         cell.classList.remove('owner-' + p);
     }
-
-    var existingIndicator = cell.querySelector('.construction-indicator');
-    var existingShares = cell.querySelector('.fractional-owners');
-
-    if (cellData.fractional && Object.keys(getParticipaciones(cellData)).length > 0) {
-        if (!existingShares) {
-            existingShares = document.createElement('div');
-            existingShares.className = 'fractional-owners';
-            cell.appendChild(existingShares);
-        }
-        existingShares.innerHTML = Object.keys(cellData.shareOwners).map(function(playerId) {
-            var porcentaje = cellData.shareOwners[playerId];
-            return '<span style="width:' + porcentaje + '%;background:' + getPlayerColor(Number(playerId)) + '" title="Jugador ' + playerId + ': ' + porcentaje + '%"></span>';
-        }).join('');
-    } else if (existingShares) {
-        existingShares.remove();
-    }
-
-    // Si la casilla tiene dueño, marcar borde del color del jugador y mostrar símbolo/casita
     if (cellData.owner) {
         cell.classList.add('property-owned');
         cell.classList.add('owner-' + cellData.owner);
+        cell.style.setProperty('--owner-color', getPlayerColor(cellData.owner));
+    } else {
+        cell.style.removeProperty('--owner-color');
+    }
 
-        if (!existingIndicator) {
-            existingIndicator = document.createElement('div');
-            existingIndicator.className = 'construction-indicator';
-            cell.appendChild(existingIndicator);
-        }
+    var firma = firmaFisica(cellData);
+    var previa = firmaFisicaPrevia[position];
+    var existente = cell.querySelector('.piezas-fisicas');
+    if (existente && existente.getAttribute('data-firma') === firma) return;
+    if (existente) existente.remove();
+    var selloViejo = cell.querySelector('.sello-hipoteca');
+    if (selloViejo) selloViejo.remove();
+    var cuartosViejos = cell.querySelector('.fractional-owners');
+    if (cuartosViejos) cuartosViejos.remove();
+    firmaFisicaPrevia[position] = firma;
 
-        var playerColor = getPlayerColor(cellData.owner);
-        var ownerPlayer = players && players[cellData.owner - 1];
-        var ownerName = ownerPlayer ? ownerPlayer.name : ('Jugador ' + cellData.owner);
+    var participaciones = cellData.fractional ? getParticipaciones(cellData) : {};
+    var idsCopropietarios = Object.keys(participaciones)
+        .filter(function(id) { return participaciones[id] > 0; });
+    if (!cellData.owner && !idsCopropietarios.length) return;
+
+    // Solo se anima cuando el estado cambia de verdad (compra,
+    // construcción, hipoteca…), no en el primer dibujo tras recargar
+    var animar = previa !== undefined && previa !== firma;
+    var duenoAnterior = previa ? Number(previa.split('|')[0]) : 0;
+
+    var piezas = document.createElement('div');
+    piezas.className = 'construction-indicator piezas-fisicas' +
+        (animar ? ' recien-colocada' : '');
+    piezas.setAttribute('data-firma', firma);
+
+    if (cellData.fractional) {
+        // Parque: cuatro cuartos físicos, cada 25% del color de su dueño
+        var cuartos = document.createElement('div');
+        cuartos.className = 'cuartos-parque';
+        var listaCuartos = [];
+        idsCopropietarios.forEach(function(id) {
+            var n = Math.round((Number(participaciones[id]) || 0) / 25);
+            for (var i = 0; i < n && listaCuartos.length < 4; i++) {
+                listaCuartos.push(Number(id));
+            }
+        });
+        while (listaCuartos.length < 4) listaCuartos.push(0);
+        listaCuartos.forEach(function(id) {
+            var cuarto = document.createElement('span');
+            cuarto.className = 'cuarto-parque' + (id ? '' : ' libre');
+            if (id) {
+                cuarto.style.background = getPlayerColor(id);
+                cuarto.title = nombreJugador(id) + ' · ' + participaciones[id] + '%';
+            } else {
+                cuarto.title = 'Participación libre (25%)';
+            }
+            cuartos.appendChild(cuarto);
+        });
+        piezas.appendChild(cuartos);
+        piezas.title = 'Copropiedad: ' + idsCopropietarios.map(function(id) {
+            return nombreJugador(Number(id)) + ' ' + participaciones[id] + '%';
+        }).join(' · ');
+    } else if (cellData.owner) {
+        // Disco del propietario, como la ficha puesta sobre su casilla
+        var marcador = document.createElement('span');
+        marcador.className = 'marcador-propietario';
+        marcador.style.background = getPlayerColor(cellData.owner);
+        marcador.textContent = avatarJugador(cellData.owner);
+        marcador.title = 'Propiedad de ' + nombreJugador(cellData.owner);
+        piezas.appendChild(marcador);
+
         var constructions = cellData.constructions || 0;
-
-        existingIndicator.style.background = playerColor;
-        existingIndicator.style.color = '#fff';
-        existingIndicator.style.border = '1.5px solid #fff';
-        existingIndicator.className = 'construction-indicator player' + cellData.owner + '-construction';
-
-        if (cellData.fractional) {
-            existingIndicator.textContent = '🌳';
-            existingIndicator.title = 'Copropiedad: ' + Object.keys(cellData.shareOwners).map(function(playerId) {
-                var copropietario = players[playerId - 1];
-                return (copropietario ? copropietario.name : 'Jugador ' + playerId) + ' ' + cellData.shareOwners[playerId] + '%';
-            }).join(' · ');
-        } else if (constructions === 4) {
-            existingIndicator.textContent = '🚀';
-            existingIndicator.title = ownerName + ' · Lanzamiento Final';
+        if (constructions >= 4) {
+            var hotel = document.createElement('span');
+            hotel.className = 'pieza-hotel';
+            hotel.textContent = 'H';
+            hotel.title = nombreJugador(cellData.owner) + ' · Hotel (complejo premium)';
+            piezas.appendChild(hotel);
         } else if (constructions > 0) {
-            existingIndicator.textContent = '🏠' + constructions;
-            existingIndicator.title = ownerName + ' · ' + constructions + ' Mentoría(s)';
-        } else {
-            existingIndicator.textContent = cellData.type === 'digital-station' ? '📱' : '🏠';
-            existingIndicator.title = 'Propiedad de ' + ownerName;
+            var casitas = document.createElement('span');
+            casitas.className = 'casitas';
+            casitas.title = nombreJugador(cellData.owner) + ' · ' +
+                constructions + ' casa(s)';
+            for (var c = 0; c < constructions; c++) {
+                var casita = document.createElement('span');
+                casita.className = 'casita';
+                casitas.appendChild(casita);
+            }
+            piezas.appendChild(casitas);
+        } else if (cellData.type === 'digital-station') {
+            var tren = document.createElement('span');
+            tren.className = 'pieza-estacion';
+            tren.textContent = '🚆';
+            tren.title = 'Estación de ' + nombreJugador(cellData.owner);
+            piezas.appendChild(tren);
         }
-    } else if (existingIndicator) {
-        existingIndicator.remove();
+        piezas.title = marcador.title;
+    }
+    cell.appendChild(piezas);
+
+    if (cellData.hipotecada) {
+        var sello = document.createElement('div');
+        sello.className = 'sello-hipoteca';
+        sello.textContent = 'HIPOTECADA';
+        sello.title = 'Hipotecada: no cobra alquiler';
+        cell.appendChild(sello);
+    }
+
+    // Momento de compra: la tarjeta de título se entrega sobre la
+    // casilla cuando aparece un dueño nuevo (no al construir/hipotecar)
+    if (animar && cellData.owner && duenoAnterior !== cellData.owner &&
+            !cellData.fractional) {
+        var tarjeta = document.createElement('div');
+        tarjeta.className = 'tarjeta-entregada';
+        tarjeta.innerHTML =
+            '<span class="tarjeta-entregada-franja" style="background:' +
+                colorZona(cellData) + '"></span>' +
+            '<span class="tarjeta-entregada-nombre">' +
+                escapeHtml(cellData.name) + '</span>' +
+            '<span class="tarjeta-entregada-dueno" style="background:' +
+                getPlayerColor(cellData.owner) + '">' +
+                escapeHtml(avatarJugador(cellData.owner)) + '</span>';
+        cell.appendChild(tarjeta);
+        setTimeout(function() { tarjeta.remove(); }, 1600);
+    }
+    if (animar) {
+        setTimeout(function() { piezas.classList.remove('recien-colocada'); }, 1000);
     }
 }
 
@@ -1018,7 +1531,11 @@ function movePlayer(playerId, steps) {
 function handleLanding(playerId, position) {
     var player = players[playerId - 1];
     var cellData = boardCells[position];
-    
+    if (!player || !cellData) {
+        finalizarTurnoAutomatico(800);
+        return;
+    }
+
     addLogEntry('📍 ' + player.name + ' llegó a: ' + cellData.name);
 
     if (cellData.type === 'card') {
@@ -1031,14 +1548,58 @@ function handleLanding(playerId, position) {
         handleTax(player, cellData);
     } else if (cellData.type === 'special-action') {
         handleSpecialAction(player, cellData);
+    } else if (cellData.type === 'jail') {
+        // Caer de visita en Retención Municipal: sin efecto, fin de turno
+        // (o repetir tirada si sacó dobles, vía finalizarTurnoAutomatico)
+        if (player.inJail) {
+            mostrarOpcionesCarcel(player);
+        } else {
+            addLogEntry('🏛️ ' + player.name + ' está de visita en Retención Municipal');
+            updatePlayerDisplay();
+            finalizarTurnoAutomatico(800);
+        }
     } else if (cellData.type === 'corner') {
         handleCorner(player, cellData);
+    } else {
+        // Tipo desconocido: nunca dejar el turno colgado
+        updatePlayerDisplay();
+        finalizarTurnoAutomatico(800);
     }
 }
 
 function handlePropertyLanding(player, cellData, position) {
     var puedeComprarParte = cellData.fractional && porcentajeDisponible(cellData) > 0;
     var esCopropietario = cellData.fractional && Boolean(getParticipaciones(cellData)[player.id]);
+    var hayCopropietariosAjenos = cellData.fractional && Object.keys(getParticipaciones(cellData))
+        .some(function(id) { return Number(id) !== player.id; });
+
+    // Hipotecada: no cobra alquiler (salvo copropietarios del Parque,
+    // donde la hipoteca solo existe con el 100% y bloquea todo)
+    if (cellData.hipotecada && cellData.owner && cellData.owner !== player.id &&
+            !esCopropietario) {
+        addLogEntry('🏦 ' + cellData.name + ' está hipotecada: sin alquiler');
+        updatePlayerDisplay();
+        finalizarTurnoAutomatico(800);
+        return;
+    }
+
+    // Carta «no puedes cobrar alquileres»: el dueño no cobra este turno
+    var duenoSinCobrar = cellData.owner && players[cellData.owner - 1] &&
+        players[cellData.owner - 1].sinCobrarAlquilerTurnos > 0 && cellData.owner !== player.id;
+    if (duenoSinCobrar && !esCopropietario) {
+        addLogEntry('🚫 ' + players[cellData.owner - 1].name + ' no puede cobrar alquileres ahora');
+        updatePlayerDisplay();
+        finalizarTurnoAutomatico(800);
+        return;
+    }
+
+    // Parque de la Paloma: si hay copropietarios ajenos se paga alquiler
+    // aunque queden participaciones libres (antes se evitaba con Continuar)
+    if (hayCopropietariosAjenos && !esCopropietario) {
+        var ownerParque = players[cellData.owner - 1] || player;
+        mostrarPopupRenta(player, ownerParque, cellData, calculateRentAdvanced(cellData, position));
+        return;
+    }
 
     if (!cellData.owner || puedeComprarParte) {
         var precioDisponible = cellData.fractional
@@ -1059,16 +1620,12 @@ function handlePropertyLanding(player, cellData, position) {
         return; // Salir aquí para evitar updatePlayerDisplay duplicado
     } else {
         addLogEntry('🏠 ' + player.name + ' está en su propia propiedad');
-        if (cellData.zone && cellData.constructions < 4) {
-            var zone = zoneData[cellData.zone];
-            if (zone && player.money >= zone.mentorCost) {
-                addLogEntry('💡 Puedes construir mentoría por €' + zone.mentorCost);
-                mostrarOpcionesCasilla(player, cellData, position);
-            } else {
-                updatePlayerDisplay();
-                finalizarTurnoAutomatico(800);
-                return;
-            }
+        var puedeConstruirAqui = cellData.zone && cellData.constructions < 4 &&
+            !cellData.hipotecada && player.money >= zoneData[cellData.zone].mentorCost;
+        if (puedeConstruirAqui || cellData.hipotecada ||
+                cellData.constructions > 0) {
+            // Construir, deshipotecar, vender mejoras o hipotecar
+            mostrarOpcionesCasilla(player, cellData, position);
         } else {
             updatePlayerDisplay();
             finalizarTurnoAutomatico(800);
@@ -1158,14 +1715,9 @@ function mostrarPopupCarta(cardType, playerId) {
 }
 
 function mostrarCartaMazo(tipoMazo) {
-    if (gameState !== 'playing') {
-        addLogEntry('ℹ️ Inicia una partida para robar cartas');
-        return;
-    }
-    var nombreMazo = tipoMazo === 'mentealfa'
-        ? (THEME.terms ? THEME.terms.deckPositiveName : 'MENTE ALFA')
-        : (THEME.terms ? THEME.terms.deckNegativeName : 'REALIDAD DEL SISTEMA');
-    mostrarPopupCarta(nombreMazo, currentPlayer);
+    // Los mazos son decorativos: solo se roba al caer en la casilla.
+    // Antes clicar el mazo robaba cartas gratis en cualquier momento.
+    addLogEntry('ℹ️ Las cartas se roban al caer en la casilla del mazo');
 }
 
 function aceptarCartaPopup() {
@@ -1174,31 +1726,771 @@ function aceptarCartaPopup() {
         var cardText = cartaPendiente;
         var cardType = tipoCartaPendiente;
         var playerId = jugadorCartaPendiente;
-        cerrarPopupCarta();
+        // Limpiar antes de cerrar para que cerrarPopupCarta no reentre
         cartaPendiente = null;
         tipoCartaPendiente = null;
         jugadorCartaPendiente = null;
+        cerrarPopupCarta();
         aplicarEfectoCarta(cardText, cardType, playerId);
         return;
     }
-    cerrarPopupCarta();
     cartaPendiente = null;
     tipoCartaPendiente = null;
     jugadorCartaPendiente = null;
+    cerrarPopupCarta();
     finalizarTurnoAutomatico(800);
 }
 
 function cerrarPopupCarta() {
     document.getElementById('popup-carta').style.display = 'none';
+    // Cerrar con la X equivale a aceptar: antes dejaba la carta pendiente
+    // y el turno colgado (sobre todo con dobles)
+    if (cartaPendiente && jugadorCartaPendiente) {
+        aceptarCartaPopup();
+    }
 }
 
-function aplicarEfectoCarta(cardText, cardType, playerId) {
+
+// ===== EFECTOS DE CARTAS DEL TEMA ACTUAL (theme-config.js) =====
+// El motor antiguo buscaba textos de otro tema; este manejador reconoce
+// las cartas de BRISA DEL MAR / LEVANTE Y OBRAS tal como están escritas.
+
+function finalizarCarta(opciones) {
+    updatePlayerDisplay();
+    // Sincronizar el efecto ya aplicado: si hay dobles o la carta se usó
+    // antes de tirar, el turno no pasa y sin esto el efecto (control de
+    // turnos, protección, dinero) no llegaba al otro cliente hasta la
+    // siguiente acción y se perdía al recargar
+    if (typeof window.sincronizarAccionLocal === 'function') {
+        window.sincronizarAccionLocal();
+    }
+    if (opciones && opciones.noFinalizarTurno) return;
+    finalizarTurnoAutomatico(800);
+}
+
+function cobrarBancoCarta(player, cantidad) {
+    if (cantidad <= 0) return;
+    player.money += cantidad;
+    addLogEntry('💰 ' + player.name + ' cobró €' + cantidad);
+    pagarDeudas(player.id);
+}
+
+function pagarBancoCarta(player, cantidad, concepto) {
+    if (cantidad <= 0) return;
+    var pagado = Math.min(cantidad, player.money);
+    player.money -= pagado;
+    addLogEntry('💸 ' + player.name + ' pagó €' + pagado + (concepto ? ' (' + concepto + ')' : ''));
+    if (pagado < cantidad) {
+        // Igual que alquiler e impuesto: deuda + contador de bancarrota
+        if (!registrarBancarrota(player, 0)) {
+            crearDeuda(player.id, 0, cantidad - pagado, concepto || 'Carta');
+        }
+    }
+}
+
+function cobrarDeCadaJugadorCarta(player, cantidad) {
+    var total = 0;
+    players.forEach(function(otro) {
+        if (otro.id !== player.id && !otro.bankrupt) {
+            var pago = Math.min(cantidad, otro.money);
+            otro.money -= pago;
+            player.money += pago;
+            total += pago;
+            if (pago < cantidad && !registrarBancarrota(otro, player.id)) {
+                crearDeuda(otro.id, player.id, cantidad - pago, 'Carta');
+            }
+        }
+    });
+    addLogEntry('💰 ' + player.name + ' cobró €' + total + ' de los demás jugadores');
+    pagarDeudas(player.id);
+}
+
+function pagarACadaJugadorCarta(player, cantidad) {
+    var primerAcreedorImpagado = null;
+    var impagos = [];
+    players.forEach(function(otro) {
+        if (otro.id !== player.id && !otro.bankrupt) {
+            var pago = Math.min(cantidad, player.money);
+            player.money -= pago;
+            otro.money += pago;
+            if (pago < cantidad) {
+                if (primerAcreedorImpagado === null) primerAcreedorImpagado = otro.id;
+                impagos.push({ acreedor: otro.id, cantidad: cantidad - pago });
+            }
+        }
+    });
+    if (impagos.length && !registrarBancarrota(player, primerAcreedorImpagado)) {
+        impagos.forEach(function(impago) {
+            crearDeuda(player.id, impago.acreedor, impago.cantidad, 'Carta');
+        });
+    }
+    addLogEntry('💸 ' + player.name + ' pagó €' + cantidad + ' a cada jugador');
+}
+
+function valorEnTablero(posicion, jugadorId) {
+    var cellData = boardCells[posicion];
+    if (!cellData) return 0;
+    return cellData.fractional
+        ? valorPropiedadParaJugador(cellData, jugadorId)
+        : (cellData.price || 0);
+}
+
+function propiedadExtremaDe(jugadorId, laMasCara) {
+    var player = players[jugadorId - 1];
+    if (!player || !player.properties.length) return null;
+    var mejor = null;
+    player.properties.forEach(function(pos) {
+        var valor = valorEnTablero(pos, jugadorId);
+        if (mejor === null ||
+            (laMasCara && valor > mejor.valor) ||
+            (!laMasCara && valor < mejor.valor)) {
+            mejor = { posicion: pos, valor: valor };
+        }
+    });
+    return mejor ? mejor.posicion : null;
+}
+
+// Transfiere una propiedad (o participación) entre jugadores o a la banca
+function transferirPropiedadDirecta(desdeId, haciaId, posicion, opciones) {
+    var cellData = boardCells[posicion];
+    if (!cellData) return false;
+    // La inmunidad no bloquea un intercambio voluntario acordado
+    if (desdeId && !(opciones && opciones.voluntario) &&
+            players[desdeId - 1].inmunePerderPropiedades > 0 && haciaId !== desdeId) {
+        addLogEntry('🛡️ ' + players[desdeId - 1].name + ' es inmune a perder propiedades');
+        return false;
+    }
+    if (desdeId) {
+        var desde = players[desdeId - 1];
+        desde.properties = desde.properties.filter(function(p) { return p !== posicion; });
+    }
+    if (cellData.fractional) {
+        var participaciones = getParticipaciones(cellData);
+        var porcentaje = desdeId ? (Number(participaciones[desdeId]) || 0) : 0;
+        if (desdeId) delete participaciones[desdeId];
+        if (haciaId && porcentaje > 0) {
+            participaciones[haciaId] = (Number(participaciones[haciaId]) || 0) + porcentaje;
+        }
+        recalcularOwnerFraccionada(cellData);
+        if (!cellData.owner) cellData.constructions = 0;
+    } else {
+        cellData.owner = haciaId || null;
+        if (!haciaId) cellData.constructions = 0;
+    }
+    if (haciaId) {
+        var hacia = players[haciaId - 1];
+        if (!Array.isArray(hacia.properties)) hacia.properties = [];
+        if (hacia.properties.indexOf(posicion) === -1) hacia.properties.push(posicion);
+    }
+    updateCellDisplay(posicion);
+    return true;
+}
+
+function perderPropiedadesEnCadena(player, cantidad, opciones, alTerminar) {
+    if (cantidad <= 0) { if (alTerminar) alTerminar(); else finalizarCarta(opciones); return; }
+    if (player.inmunePerderPropiedades > 0) {
+        addLogEntry('🛡️ ' + player.name + ' es inmune a perder propiedades');
+        if (alTerminar) alTerminar(); else finalizarCarta(opciones);
+        return;
+    }
+    procesarPerderPropiedad(player.id, function() {
+        perderPropiedadesEnCadena(player, cantidad - 1, opciones, alTerminar);
+    });
+}
+
+function robarPropiedadesEnCadena(player, cantidad, opciones, alTerminar) {
+    if (cantidad <= 0) { if (alTerminar) alTerminar(); else finalizarCarta(opciones); return; }
+    procesarRobarPropiedad(player.id, function() {
+        robarPropiedadesEnCadena(player, cantidad - 1, opciones, alTerminar);
+    });
+}
+
+function construirGratisEnCadena(player, cantidad, opciones, alTerminar) {
+    if (cantidad <= 0) { if (alTerminar) alTerminar(); else finalizarCarta(opciones); return; }
+    var opcionesPropiedades = (player.properties || [])
+        .filter(function(pos) {
+            var cellData = boardCells[pos];
+            return cellData.type === 'property' && (cellData.constructions || 0) < 4 &&
+                (!cellData.fractional || getParticipaciones(cellData)[player.id] === 100);
+        })
+        .map(function(pos) {
+            return { id: pos, nombre: boardCells[pos].name, icono: '🏗️',
+                     zona: boardCells[pos].zone, tipo: 'propiedad' };
+        });
+    if (!opcionesPropiedades.length) {
+        addLogEntry('❌ ' + player.name + ' no tiene propiedades donde construir gratis');
+        if (alTerminar) alTerminar(); else finalizarCarta(opciones);
+        return;
+    }
+    mostrarPopupSeleccion('CONSTRUCCIÓN GRATIS', 'Elige dónde construir la mejora gratis',
+        opcionesPropiedades, function(seleccionada) {
+            var cellData = boardCells[seleccionada.id];
+            var tipo = (cellData.constructions || 0) === 3 ? 'hotel' : 'casa';
+            if (verificarLimiteConstrucciones(tipo)) {
+                usarConstruccion(tipo);
+                cellData.constructions++;
+                addLogEntry('🏗️ ' + player.name + ' construyó gratis en ' + cellData.name);
+                updateCellDisplay(seleccionada.id);
+            } else {
+                addLogEntry('❌ No quedan construcciones disponibles');
+            }
+            construirGratisEnCadena(player, cantidad - 1, opciones, alTerminar);
+        });
+}
+
+// Selección de compra por carta: sin dueño (descuento) o de otro jugador
+function seleccionarCompraCarta(player, descuento, soloDeOtros, opciones) {
+    var candidatos = [];
+    boardCells.forEach(function(cellData, pos) {
+        if (cellData.type !== 'property' && cellData.type !== 'digital-station') return;
+        if (soloDeOtros) {
+            if (!cellData.owner || cellData.owner === player.id || cellData.fractional) return;
+        } else if (cellData.owner || (cellData.fractional &&
+                Object.keys(getParticipaciones(cellData)).length > 0)) {
+            return;
+        }
+        candidatos.push({
+            id: pos, nombre: cellData.name, icono: '🏠', zona: cellData.zone,
+            precio: Math.round(cellData.price * (1 - descuento)), tipo: 'propiedad'
+        });
+    });
+    if (!candidatos.length) {
+        addLogEntry('❌ No hay propiedades disponibles para esta carta');
+        finalizarCarta(opciones);
+        return;
+    }
+    mostrarPopupSeleccion('COMPRAR PROPIEDAD', 'Elige la propiedad',
+        candidatos, function(seleccionada) {
+            var cellData = boardCells[seleccionada.id];
+            var precio = Math.round(cellData.price * (1 - descuento));
+            if (player.money < precio) {
+                addLogEntry('❌ ' + player.name + ' no tiene €' + precio + ' para ' + cellData.name);
+                finalizarCarta(opciones);
+                return;
+            }
+            player.money -= precio;
+            if (soloDeOtros && cellData.owner) {
+                players[cellData.owner - 1].money += precio;
+                transferirPropiedadDirecta(cellData.owner, player.id, seleccionada.id);
+            } else if (cellData.fractional) {
+                cellData.shareOwners = {};
+                cellData.shareOwners[player.id] = 100;
+                cellData.owner = player.id;
+                if (player.properties.indexOf(seleccionada.id) === -1) {
+                    player.properties.push(seleccionada.id);
+                }
+                updateCellDisplay(seleccionada.id);
+            } else {
+                cellData.owner = player.id;
+                cellData.constructions = 0;
+                if (player.properties.indexOf(seleccionada.id) === -1) {
+                    player.properties.push(seleccionada.id);
+                }
+                updateCellDisplay(seleccionada.id);
+            }
+            addLogEntry('🏠 ' + player.name + ' compró ' + cellData.name + ' por €' + precio);
+            if (cellData.zone) verificarMonopolio(cellData.zone, player.id);
+            checkWinCondition();
+            finalizarCarta(opciones);
+        });
+}
+
+function irACasillaCarta(player, posicion) {
+    var pasos = (posicion - player.position + boardCells.length) % boardCells.length;
+    if (pasos === 0) {
+        handleLanding(player.id, posicion);
+    } else {
+        movePlayer(player.id, pasos);
+    }
+}
+
+function aplicarEfectoCartaTema(cardText, cardType, playerId, opciones) {
+    var player = players[playerId - 1];
+    var texto = cardText;
+    var m;
+
+    // --- Cartas guardables al usarlas ---
+    if (texto.indexOf('Bono de movilidad') !== -1) {
+        player.inJail = false;
+        player.jailTurns = 0;
+        addLogEntry('🚌 ' + player.name + ' salió de Retención Municipal con el bono');
+        finalizarCarta(opciones);
+        return;
+    }
+    if (texto.indexOf('Seguro comercial') !== -1 || texto.indexOf('Fondo de contingencia') !== -1) {
+        var protecciones = texto.indexOf('Fondo de contingencia') !== -1 ? 2 : 1;
+        cobrarBancoCarta(player, protecciones === 2 ? 600 : 400);
+        if (!proteccionesActivas[playerId]) {
+            proteccionesActivas[playerId] = { tipo: 'negativas', cantidad: 0 };
+        }
+        proteccionesActivas[playerId].cantidad += protecciones;
+        addLogEntry('🛡️ ' + player.name + ' tiene protección contra ' +
+            proteccionesActivas[playerId].cantidad + ' carta(s) negativa(s)');
+        finalizarCarta(opciones);
+        return;
+    }
+    if (texto.indexOf('Llave de la ciudad') !== -1) {
+        cobrarBancoCarta(player, 500);
+        procesarRobarCartaEspecial(playerId, function() { finalizarCarta(opciones); });
+        return;
+    }
+
+    // --- Especiales con selección o lógica propia ---
+    if (texto.indexOf('Oferta de compra') !== -1) {
+        mostrarPopupSeleccion('OFERTA DE COMPRA', 'Elige una opción', [
+            { id: 'aceptar', nombre: 'Cobrar €1200 y perder 2 propiedades', icono: '💰', tipo: 'opcion' },
+            { id: 'rechazar', nombre: 'Rechazar y pagar €200', icono: '🚫', tipo: 'opcion' }
+        ], function(seleccionada) {
+            if (seleccionada.id === 'aceptar') {
+                cobrarBancoCarta(player, 1200);
+                perderPropiedadesEnCadena(player, 2, opciones);
+            } else {
+                pagarBancoCarta(player, 200, 'Oferta rechazada');
+                finalizarCarta(opciones);
+            }
+        });
+        return;
+    }
+    if (texto.indexOf('Video viral') !== -1) {
+        var masCaraLibre = null;
+        boardCells.forEach(function(cellData, pos) {
+            if (cellData.type === 'property' && !cellData.owner &&
+                !(cellData.fractional && Object.keys(getParticipaciones(cellData)).length) &&
+                (!masCaraLibre || cellData.price > boardCells[masCaraLibre].price)) {
+                masCaraLibre = pos;
+            }
+        });
+        if (masCaraLibre === null) { finalizarCarta(opciones); return; }
+        player.position = masCaraLibre;
+        updatePlayerPieces();
+        var precioMitad = Math.round(boardCells[masCaraLibre].price / 2);
+        if (player.money >= precioMitad) {
+            player.money -= precioMitad;
+            if (boardCells[masCaraLibre].fractional) {
+                boardCells[masCaraLibre].shareOwners = {};
+                boardCells[masCaraLibre].shareOwners[playerId] = 100;
+            }
+            boardCells[masCaraLibre].owner = playerId;
+            if (player.properties.indexOf(masCaraLibre) === -1) player.properties.push(masCaraLibre);
+            updateCellDisplay(masCaraLibre);
+            addLogEntry('🎥 ' + player.name + ' compró ' + boardCells[masCaraLibre].name +
+                ' con 50% de descuento por €' + precioMitad);
+            checkWinCondition();
+        } else {
+            addLogEntry('❌ ' + player.name + ' no puede pagar €' + precioMitad);
+        }
+        finalizarCarta(opciones);
+        return;
+    }
+    if (texto.indexOf('Campaña turística exitosa') !== -1) {
+        cobrarBancoCarta(player, 600);
+        seleccionarCompraCarta(player, 0, true, opciones);
+        return;
+    }
+    if (texto.indexOf('Oportunidad de inversión') !== -1) {
+        seleccionarCompraCarta(player, 0.5, false, opciones);
+        return;
+    }
+    if (texto.indexOf('Festival local') !== -1) {
+        for (var paso = 1; paso <= boardCells.length; paso++) {
+            var posLibre = (player.position + paso) % boardCells.length;
+            var celdaLibre = boardCells[posLibre];
+            if ((celdaLibre.type === 'property' || celdaLibre.type === 'digital-station') &&
+                !celdaLibre.owner &&
+                !(celdaLibre.fractional && Object.keys(getParticipaciones(celdaLibre)).length)) {
+                player.position = posLibre;
+                updatePlayerPieces();
+                if (celdaLibre.fractional) {
+                    celdaLibre.shareOwners = {};
+                    celdaLibre.shareOwners[playerId] = 100;
+                }
+                celdaLibre.owner = playerId;
+                if (player.properties.indexOf(posLibre) === -1) player.properties.push(posLibre);
+                updateCellDisplay(posLibre);
+                addLogEntry('🔥 ' + player.name + ' se quedó gratis ' + celdaLibre.name);
+                checkWinCondition();
+                break;
+            }
+        }
+        finalizarCarta(opciones);
+        return;
+    }
+    if (texto.indexOf('Postal de la Costa del Sol') !== -1) {
+        cobrarBancoCarta(player, 600);
+        var otrosPosicion = players.filter(function(p) { return p.id !== playerId && !p.bankrupt; })
+            .map(function(p) { return { id: p.id, nombre: p.name, icono: '👤', tipo: 'jugador' }; });
+        if (!otrosPosicion.length) { finalizarCarta(opciones); return; }
+        mostrarPopupSeleccion('INTERCAMBIAR POSICIONES', 'Elige con quién intercambiar',
+            otrosPosicion, function(seleccionado) {
+                var otro = players[seleccionado.id - 1];
+                var posTemporal = player.position;
+                player.position = otro.position;
+                otro.position = posTemporal;
+                updatePlayerPieces();
+                addLogEntry('🌴 ' + player.name + ' intercambió posiciones con ' + otro.name);
+                finalizarCarta(opciones);
+            });
+        return;
+    }
+    if (texto.indexOf('Atajo por el Arroyo') !== -1) {
+        cobrarBancoCarta(player, 500);
+        var casillas = boardCells.map(function(cellData, pos) {
+            return { id: pos, nombre: cellData.name, icono: '🎯', zona: cellData.zone, tipo: 'casilla' };
+        });
+        mostrarPopupSeleccion('ATAJO', 'Elige la casilla destino', casillas, function(seleccionada) {
+            irACasillaCarta(player, seleccionada.id);
+        });
+        return;
+    }
+    if (texto.indexOf('Ruta panorámica') !== -1) {
+        cobrarBancoCarta(player, 500);
+        var posMasCara = 0;
+        boardCells.forEach(function(cellData, pos) {
+            if ((cellData.price || 0) > (boardCells[posMasCara].price || 0)) posMasCara = pos;
+        });
+        irACasillaCarta(player, posMasCara);
+        return;
+    }
+    if (texto.indexOf('Cercanías sin retrasos') !== -1) {
+        var d1 = Math.floor(Math.random() * 6) + 1;
+        var d2 = Math.floor(Math.random() * 6) + 1;
+        var d3 = Math.floor(Math.random() * 6) + 1;
+        addLogEntry('🚆 ' + player.name + ' tiró 3 dados: ' + d1 + '+' + d2 + '+' + d3 +
+            ' = ' + (d1 + d2 + d3));
+        movePlayer(playerId, d1 + d2 + d3);
+        return;
+    }
+    if (texto.indexOf('Regata en Puerto Marina') !== -1) {
+        cobrarBancoCarta(player, 400);
+        addLogEntry('⛵ ' + player.name + ' roba otra carta');
+        setTimeout(function() { mostrarPopupCarta(cardType, playerId); }, 600);
+        updatePlayerDisplay();
+        return;
+    }
+    if (texto.indexOf('Premio Costa del Sol') !== -1 ||
+        texto.indexOf('Operación urbanística') !== -1) {
+        players.forEach(function(otro) {
+            if (otro.id === playerId || otro.bankrupt) return;
+            var posRobada = propiedadExtremaDe(otro.id, false);
+            if (posRobada !== null && transferirPropiedadDirecta(otro.id, playerId, posRobada)) {
+                addLogEntry('🏆 ' + player.name + ' robó ' + boardCells[posRobada].name + ' a ' + otro.name);
+            }
+            if (texto.indexOf('Premio Costa del Sol') !== -1) {
+                var guardadasOtro = cartasEspecialesGuardadas[otro.id] || [];
+                if (guardadasOtro.length) {
+                    if (!cartasEspecialesGuardadas[playerId]) cartasEspecialesGuardadas[playerId] = [];
+                    cartasEspecialesGuardadas[playerId].push(guardadasOtro.shift());
+                    addLogEntry('🃏 ' + player.name + ' robó una carta guardada a ' + otro.name);
+                }
+            }
+        });
+        if (texto.indexOf('Operación urbanística') !== -1) {
+            player.inJail = true;
+            player.jailTurns = 0;
+            player.position = 10;
+            player.pierdeTurnos = (player.pierdeTurnos || 0) + 1;
+            debeSeguitTirando = false;
+            doblesConsecutivos = 0;
+            updatePlayerPieces();
+            addLogEntry('🏛️ ' + player.name + ' va a Retención Municipal por 2 turnos');
+        }
+        checkWinCondition();
+        finalizarCarta(opciones);
+        return;
+    }
+    if (texto.indexOf('Distinción local') !== -1) {
+        var victimaValiosa = null;
+        players.forEach(function(otro) {
+            if (otro.id === playerId || otro.bankrupt) return;
+            var pos = propiedadExtremaDe(otro.id, true);
+            if (pos !== null && (!victimaValiosa ||
+                valorEnTablero(pos, otro.id) > valorEnTablero(victimaValiosa.pos, victimaValiosa.id))) {
+                victimaValiosa = { id: otro.id, pos: pos };
+            }
+        });
+        if (victimaValiosa && transferirPropiedadDirecta(victimaValiosa.id, playerId, victimaValiosa.pos)) {
+            addLogEntry('👑 ' + player.name + ' robó ' + boardCells[victimaValiosa.pos].name);
+        }
+        cobrarBancoCarta(player, 300);
+        checkWinCondition();
+        finalizarCarta(opciones);
+        return;
+    }
+    if (texto.indexOf('Cambio de imagen fallido') !== -1) {
+        pagarBancoCarta(player, 600, 'Cambio de imagen');
+        var miMasCara = propiedadExtremaDe(playerId, true);
+        var ajenaMasBarata = null;
+        players.forEach(function(otro) {
+            if (otro.id === playerId || otro.bankrupt) return;
+            var pos = propiedadExtremaDe(otro.id, false);
+            if (pos !== null && (!ajenaMasBarata ||
+                valorEnTablero(pos, otro.id) < valorEnTablero(ajenaMasBarata.pos, ajenaMasBarata.id))) {
+                ajenaMasBarata = { id: otro.id, pos: pos };
+            }
+        });
+        if (miMasCara !== null && ajenaMasBarata) {
+            transferirPropiedadDirecta(playerId, ajenaMasBarata.id, miMasCara);
+            transferirPropiedadDirecta(ajenaMasBarata.id, playerId, ajenaMasBarata.pos);
+            addLogEntry('🔄 ' + player.name + ' intercambió ' + boardCells[miMasCara].name +
+                ' por ' + boardCells[ajenaMasBarata.pos].name);
+        }
+        finalizarCarta(opciones);
+        return;
+    }
+    if (texto.indexOf('Contrato desfavorable') !== -1) {
+        pagarBancoCarta(player, 600, 'Contrato desfavorable');
+        var miMasBarata = propiedadExtremaDe(playerId, false);
+        var receptores = players.filter(function(p) { return p.id !== playerId && !p.bankrupt; })
+            .map(function(p) { return { id: p.id, nombre: p.name, icono: '👤', tipo: 'jugador' }; });
+        if (miMasBarata === null || !receptores.length) { finalizarCarta(opciones); return; }
+        mostrarPopupSeleccion('DAR PROPIEDAD', 'Elige a quién dar ' + boardCells[miMasBarata].name,
+            receptores, function(seleccionado) {
+                transferirPropiedadDirecta(playerId, seleccionado.id, miMasBarata);
+                addLogEntry('🤝 ' + player.name + ' dio ' + boardCells[miMasBarata].name +
+                    ' a ' + players[seleccionado.id - 1].name);
+                finalizarCarta(opciones);
+            });
+        return;
+    }
+    if (texto.indexOf('Concesión excepcional') !== -1 ||
+        texto.indexOf('Convenio turístico') !== -1) {
+        // Control de turnos ajenos: durante el/los próximo(s) turno(s) del
+        // objetivo decides tú en su lugar (dados, compras, pagos, cárcel).
+        // Convenio = 1 turno (cobra €800); Concesión = 2 turnos (paga €2000).
+        // Se elige objetivo antes de cobrar/pagar: si no hay nadie elegible
+        // no se cobra ni se paga nada.
+        var esConcesion = texto.indexOf('Concesión excepcional') !== -1;
+        var turnosControl = esConcesion ? 2 : 1;
+        var elegiblesControl = players.filter(function(p) {
+            return p.id !== playerId && !p.bankrupt &&
+                !(controlTurnos && controlTurnos.turnosRestantes > 0 &&
+                  controlTurnos.objetivoId === p.id);
+        }).map(function(p) {
+            return { id: p.id, nombre: p.name, icono: '🎮', tipo: 'jugador' };
+        });
+        if (!elegiblesControl.length) {
+            addLogEntry('ℹ️ No hay ningún jugador al que controlar ahora');
+            finalizarCarta(opciones);
+            return;
+        }
+        mostrarPopupSeleccion('CONTROL DE TURNOS',
+            'Elige de quién controlas los próximos ' + turnosControl + ' turno(s)',
+            elegiblesControl, function(seleccionado) {
+                if (esConcesion) {
+                    pagarBancoCarta(player, 2000, 'Concesión excepcional');
+                } else {
+                    cobrarBancoCarta(player, 800);
+                }
+                controlTurnos = {
+                    controladorId: playerId,
+                    objetivoId: seleccionado.id,
+                    turnosRestantes: turnosControl,
+                    version: ((controlTurnos && controlTurnos.version) || 0) + 1,
+                    creadoEn: Date.now()
+                };
+                addLogEntry('🎮 ' + player.name + ' controlará los próximos ' +
+                    turnosControl + ' turno(s) de ' +
+                    players[seleccionado.id - 1].name);
+                finalizarCarta(opciones);
+            });
+        return;
+    }
+
+    // --- Parser compositivo para el resto de cartas ---
+    var movimiento = null; // {tipo:'avanza'|'retrocede', pasos}
+    var perderProps = 0;
+    var robarProps = 0;
+    var construirGratis = 0;
+
+    if ((m = texto.match(/cobra €(\d+) de cada jugador/i))) {
+        cobrarDeCadaJugadorCarta(player, parseInt(m[1]));
+    } else if ((m = texto.match(/todos los jugadores te pagan €(\d+)/i))) {
+        cobrarDeCadaJugadorCarta(player, parseInt(m[1]));
+    } else if ((m = texto.match(/cobra €(\d+) por cada propiedad/i))) {
+        cobrarBancoCarta(player, parseInt(m[1]) * (player.properties || []).length);
+    } else if ((m = texto.match(/cobra €(\d+) por cada jugador/i))) {
+        cobrarBancoCarta(player, parseInt(m[1]) * players.filter(function(p) { return !p.bankrupt; }).length);
+    } else if ((m = texto.match(/cobra €(\d+)/i))) {
+        cobrarBancoCarta(player, parseInt(m[1]));
+        var extraCada = texto.match(/todos los jugadores te pagan €(\d+)/i);
+        if (extraCada) cobrarDeCadaJugadorCarta(player, parseInt(extraCada[1]));
+    }
+    if ((m = texto.match(/todos los jugadores cobran €(\d+)/i))) {
+        players.forEach(function(p) { if (!p.bankrupt) p.money += parseInt(m[1]); });
+        addLogEntry('📝 Todos los jugadores cobraron €' + m[1]);
+    }
+    if ((m = texto.match(/todos los jugadores te roban €(\d+)/i))) {
+        pagarACadaJugadorCarta(player, parseInt(m[1]));
+    } else if ((m = texto.match(/(?:paga|da) €(\d+) a cada jugador/i))) {
+        pagarACadaJugadorCarta(player, parseInt(m[1]));
+    }
+    if ((m = texto.match(/(?:paga|pierdes|pierde) €(\d+)/i)) &&
+        !/^\s*a cada jugador/i.test(texto.slice(m.index + m[0].length))) {
+        pagarBancoCarta(player, parseInt(m[1]), 'Carta');
+    } else if (/pierde \d+ propiedad/i.test(texto) &&
+        (m = texto.match(/y €(\d+)/i))) {
+        // «Pierde 1 propiedad y €400»
+        pagarBancoCarta(player, parseInt(m[1]), 'Carta');
+    }
+    if ((m = texto.match(/avanza (\d+) casillas/i))) {
+        movimiento = { tipo: 'avanza', pasos: parseInt(m[1]) };
+    }
+    if ((m = texto.match(/retrocede (\d+) casillas/i))) {
+        movimiento = { tipo: 'retrocede', pasos: parseInt(m[1]) };
+    }
+    if (/repite turno/i.test(texto)) {
+        debeSeguitTirando = true;
+        addLogEntry('🔄 ' + player.name + ' repite turno');
+    }
+    if ((m = texto.match(/pierdes (\d+) turnos/i))) {
+        player.pierdeTurnos = (player.pierdeTurnos || 0) + parseInt(m[1]);
+        debeSeguitTirando = false;
+        addLogEntry('⏸️ ' + player.name + ' perderá ' + m[1] + ' turno(s)');
+    } else if (/pierdes turno|pierde turno/i.test(texto)) {
+        player.pierdeTurnos = (player.pierdeTurnos || 0) + 1;
+        debeSeguitTirando = false;
+        addLogEntry('⏸️ ' + player.name + ' perderá el próximo turno');
+    }
+    if (/no puedes tirar dados el próximo turno/i.test(texto)) {
+        player.pierdeTurnos = (player.pierdeTurnos || 0) + 1;
+    }
+    if ((m = texto.match(/no puedes cobrar alquileres por (\d+) turnos/i))) {
+        player.sinCobrarAlquilerTurnos = parseInt(m[1]);
+        addLogEntry('🚫 ' + player.name + ' no cobrará alquileres por ' + m[1] + ' turnos');
+    }
+    if (/inmune a la siguiente carta negativa/i.test(texto)) {
+        if (!proteccionesActivas[playerId]) {
+            proteccionesActivas[playerId] = { tipo: 'negativas', cantidad: 0 };
+        }
+        proteccionesActivas[playerId].cantidad++;
+        addLogEntry('🛡️ ' + player.name + ' es inmune a la siguiente carta negativa');
+    }
+    if ((m = texto.match(/inmune a perder propiedades por (\d+) turnos/i))) {
+        player.inmunePerderPropiedades = parseInt(m[1]);
+        addLogEntry('🛡️ ' + player.name + ' es inmune a perder propiedades por ' + m[1] + ' turnos');
+    }
+    if (/duplica el alquiler de todas tus propiedades por 3 turnos/i.test(texto)) {
+        player.turnosAlquilerDoble = 3;
+        addLogEntry('🏗️ ' + player.name + ' duplica alquileres por 3 turnos');
+    }
+    if (/duplica el valor de construcción/i.test(texto)) {
+        player.bonoConstruccionDoble = true;
+        addLogEntry('📅 ' + player.name + ' duplica el alquiler de sus construcciones');
+    }
+    if (/todas las construcciones de tus propiedades/i.test(texto)) {
+        (player.properties || []).forEach(function(pos) {
+            var cellData = boardCells[pos];
+            if (cellData.constructions === 4) liberarConstruccion('hotel', 1);
+            else if (cellData.constructions > 0) liberarConstruccion('casa', cellData.constructions);
+            cellData.constructions = 0;
+            updateCellDisplay(pos);
+        });
+        addLogEntry('🏠 ' + player.name + ' perdió todas sus construcciones');
+    }
+    if (/todos los jugadores avanzan (\d+) casillas/i.test(texto)) {
+        var avanceTodos = parseInt(texto.match(/todos los jugadores avanzan (\d+) casillas/i)[1]);
+        players.forEach(function(p) {
+            if (p.id !== playerId && !p.bankrupt) {
+                p.position = (p.position + avanceTodos) % boardCells.length;
+            }
+        });
+        updatePlayerPieces();
+    }
+    if (/construye una mentoría gratis/i.test(texto)) construirGratis = 1;
+    if (/construye mentorías gratis en 2 propiedades/i.test(texto)) construirGratis = 2;
+    if ((m = texto.match(/(?:pierde|pierdes) (\d+) propiedades/i))) {
+        perderProps = parseInt(m[1]);
+    } else if (/pierde 1 propiedad/i.test(texto)) {
+        perderProps = 1;
+    }
+    if (/pierde la propiedad más valiosa|pierde tu propiedad más valiosa/i.test(texto)) {
+        var posValiosa = propiedadExtremaDe(playerId, true);
+        if (posValiosa !== null && transferirPropiedadDirecta(playerId, null, posValiosa)) {
+            addLogEntry('💔 ' + player.name + ' perdió ' + boardCells[posValiosa].name);
+        }
+    }
+    if ((m = texto.match(/roba (\d+) propiedades/i))) {
+        robarProps = parseInt(m[1]);
+    } else if (/roba 1 propiedad/i.test(texto)) {
+        robarProps = 1;
+    }
+
+    // Orden: selecciones primero; el movimiento resuelve su casilla al final
+    var continuar = function() {
+        if (movimiento && movimiento.tipo === 'avanza') {
+            movePlayer(playerId, movimiento.pasos);
+        } else if (movimiento && movimiento.tipo === 'retrocede') {
+            player.position = (player.position - movimiento.pasos + boardCells.length) % boardCells.length;
+            updatePlayerPieces();
+            addLogEntry('↩️ ' + player.name + ' retrocedió ' + movimiento.pasos + ' casillas');
+            handleLanding(playerId, player.position);
+        } else {
+            finalizarCarta(opciones);
+        }
+    };
+    if (perderProps > 0) {
+        perderPropiedadesEnCadena(player, perderProps, opciones, continuar);
+        updatePlayerDisplay();
+        return;
+    }
+    if (robarProps > 0) {
+        robarPropiedadesEnCadena(player, robarProps, opciones, continuar);
+        updatePlayerDisplay();
+        return;
+    }
+    if (construirGratis > 0) {
+        construirGratisEnCadena(player, construirGratis, opciones, continuar);
+        updatePlayerDisplay();
+        return;
+    }
+    continuar();
+}
+
+
+function aplicarEfectoCarta(cardText, cardType, playerId, opciones) {
     var player = players[playerId - 1];
     var positiveDeckName = THEME.terms ? THEME.terms.deckPositiveName : 'MENTE ALFA';
     var negativeDeckName = THEME.terms ? THEME.terms.deckNegativeName : 'REALIDAD DEL SISTEMA';
-    
-    // Variable para saber si es guardable (pero ejecutamos efectos primero)
+    opciones = opciones || {};
+
     var esGuardable = cardText.includes('[GUARDABLE]');
+    var esCartaDelTema = menteAlfaCards.indexOf(cardText) !== -1 ||
+        realidadSistemaCards.indexOf(cardText) !== -1;
+
+    // Guardable al robarla: se guarda sin aplicar efecto ni consumir
+    // protección. Al usarla (desdeGuardada) se aplica una sola vez.
+    if (esGuardable && !opciones.desdeGuardada) {
+        guardarCarta(playerId, cardText, cardType);
+        addLogEntry('🃏 ' + player.name + ' guardó una carta para usar después');
+        finalizarCarta(opciones);
+        return;
+    }
+
+    if (esCartaDelTema) {
+        if (cardType === 'mente-alfa' || cardType === positiveDeckName) {
+            giveFollowers(playerId, 25, 'Carta ' + positiveDeckName);
+            playSound('good', 'menteAlfaCard');
+        } else {
+            playSound('bad', 'realidadCard');
+        }
+        // Protección: solo ante cartas negativas perjudiciales y no guardables
+        var textoMin = cardText.toLowerCase();
+        var esPerjudicial = (cardType === negativeDeckName || cardType === 'realidad-sistema') &&
+            /paga €|pierdes|pierde |retrocede|da €|te roban|intercambia tu|da tu propiedad/.test(textoMin);
+        if (esPerjudicial && proteccionesActivas[playerId] &&
+            proteccionesActivas[playerId].cantidad > 0) {
+            proteccionesActivas[playerId].cantidad--;
+            addLogEntry('🛡️ ' + player.name + ' está protegido contra esta carta negativa (quedan ' +
+                proteccionesActivas[playerId].cantidad + ')');
+            if (proteccionesActivas[playerId].cantidad <= 0) {
+                delete proteccionesActivas[playerId];
+            }
+            finalizarCarta(opciones);
+            return;
+        }
+        aplicarEfectoCartaTema(cardText, cardType, playerId, opciones);
+        return;
+    }
     
     // Ganar seguidores por sacar cartas
     if (cardType === 'mente-alfa' || cardType === positiveDeckName) {
@@ -1635,8 +2927,8 @@ function aplicarEfectoCarta(cardText, cardType, playerId) {
         // Esta carta también permite robar carta especial, se guardará al final
     }
 
-    // Si es una carta guardable, guardarla después de ejecutar efectos inmediatos
-    if (esGuardable) {
+    // Guardable de otro tema: guardar solo al robarla, nunca al usarla
+    if (esGuardable && !opciones.desdeGuardada) {
         guardarCarta(playerId, cardText, cardType);
         addLogEntry('🃏 ' + player.name + ' guardó una carta especial para usar después');
     }
@@ -1673,12 +2965,12 @@ function updatePlayerDisplay() {
     
     document.getElementById('current-player').innerHTML = 
         '<div class="current-player-header">' +
-            '<span class="player-icon-display">' + playerIcon + '</span>' +
+            '<span class="player-icon-display">' + escapeHtml(playerIcon) + '</span>' +
             '<span class="player-number-display player' + player.id + '">' + player.id + '</span>' +
         '</div>' +
-        '<div class="player-name-display">' + playerNameWithoutIcon + '</div>' +
+        '<div class="player-name-display">' + escapeHtml(playerNameWithoutIcon) + '</div>' +
         '<div class="player-money-display">€' + player.money + '</div>' +
-        '<div class="player-location-display">' + cellName + '</div>';
+        '<div class="player-location-display">' + escapeHtml(cellName) + '</div>';
     
     var zonesOwned = {};
     for (var i = 0; i < player.properties.length; i++) {
@@ -1696,7 +2988,7 @@ function updatePlayerDisplay() {
     var zoneInfo = '';
     for (var zone in zonesOwned) {
         var data = zonesOwned[zone];
-        zoneInfo += zone + ': ' + data.count + '🏠 ' + data.constructions + '🏗️ ';
+        zoneInfo += escapeHtml(zone) + ': ' + data.count + '🏠 ' + data.constructions + '🏗️ ';
     }
     
     // Información de protecciones
@@ -1727,20 +3019,55 @@ function updatePlayerDisplay() {
         bancarrotasInfo = '⚠️ Bancarrotas: ' + contadorBancarrotas[player.id] + '/3<br>';
     }
     
+    var controlInfo = '';
+    if (controlTurnos && controlTurnos.turnosRestantes > 0) {
+        var controlador = players[controlTurnos.controladorId - 1];
+        var objetivo = players[controlTurnos.objetivoId - 1];
+        if (controlador && objetivo) {
+            controlInfo = '🎮 ' + escapeHtml(controlador.name) + ' controla ' +
+                controlTurnos.turnosRestantes + ' turno(s) de ' +
+                escapeHtml(objetivo.name) + '<br>';
+        }
+    }
+    var intercambioInfo = intercambioPendiente()
+        ? '🔄 Oferta de intercambio pendiente<br>' : '';
+
     // Información del rango LLADOS
     var rankInfo = getRankInfo(player.id);
-    var rangoInfo = rankInfo.icon + ' ' + rankInfo.name + '<br>';
+    var rangoInfo = escapeHtml(rankInfo.icon) + ' ' + escapeHtml(rankInfo.name) + '<br>';
     
     // Información de seguidores
     var seguidoresInfo = '📈 Prestigio: ' + player.followers + '<br>';
     
-    document.getElementById('player-stats').innerHTML = 
-        'Propiedades: ' + player.properties.length + '<br>' +
+    var titulosHtml = '';
+    if (player.properties.length) {
+        titulosHtml = '<span class="mis-titulos">' + player.properties.map(function(pos) {
+            var cd = boardCells[pos];
+            if (!cd) return '';
+            var marca = cd.hipotecada ? '🏦'
+                : (cd.constructions >= 4 ? '🏨'
+                : (cd.constructions > 0 ? '🏠'.repeat(cd.constructions)
+                : (cd.fractional
+                    ? '🌳' + (getParticipaciones(cd)[player.id] || 0) + '%'
+                    : (cd.type === 'digital-station' ? '🚆' : ''))));
+            return '<span class="mini-titulo' + (cd.hipotecada ? ' mini-hipotecada' : '') +
+                '" title="' + escapeHtml(cd.name) +
+                (cd.hipotecada ? ' · Hipotecada' : '') + '">' +
+                '<span class="mini-titulo-franja" style="background:' +
+                colorZona(cd) + '"></span>' + escapeHtml(cd.name) +
+                (marca ? ' ' + marca : '') + '</span>';
+        }).join('') + '</span>';
+    }
+
+    document.getElementById('player-stats').innerHTML =
+        'Propiedades: ' + player.properties.length + '<br>' + titulosHtml +
         'Construcciones: ' + player.constructions + '<br>' +
         (zoneInfo ? 'Zonas: ' + zoneInfo + '<br>' : '') +
         rangoInfo +
         seguidoresInfo +
         proteccionInfo +
+        controlInfo +
+        intercambioInfo +
         cartasGuardadasInfo +
         deudasInfo +
         bancarrotasInfo +
@@ -1764,7 +3091,7 @@ function updateButtonStates() {
         ? Math.round(cellData.price * Math.min(cellData.shareSize || 25, porcentajeDisponible(cellData)) / 100)
         : (cellData ? cellData.price : 0);
     var propiedadDisponible = cellData && (!cellData.owner || (cellData.fractional && porcentajeDisponible(cellData) > 0));
-    var canBuy = cellData && cellData.type === 'property' && propiedadDisponible && player.money >= precioCompra && !player.bankrupt;
+    var canBuy = turnPhase === 'action' && cellData && cellData.type === 'property' && propiedadDisponible && player.money >= precioCompra && !player.bankrupt;
     buyBtn.disabled = !canBuy;
     buyBtn.style.opacity = canBuy ? '1' : '0.5';
     
@@ -1775,7 +3102,7 @@ function updateButtonStates() {
     if (cellData && cellData.type === 'property' && cellData.owner === player.id && cellData.zone && tieneControlCompleto) {
         var zone = zoneData[cellData.zone];
         var currentConstructions = cellData.constructions || 0;
-        canBuild = currentConstructions < 4 && player.money >= zone.mentorCost && !player.bankrupt;
+        canBuild = turnPhase === 'action' && currentConstructions < 4 && !cellData.hipotecada && player.money >= zone.mentorCost && !player.bankrupt;
     }
     buildBtn.disabled = !canBuild;
     buildBtn.style.opacity = canBuild ? '1' : '0.5';
@@ -1800,8 +3127,18 @@ function updateButtonStates() {
         }
     }
     canTrade = canTrade && otherPlayersActive;
-    tradeBtn.disabled = !canTrade;
-    tradeBtn.style.opacity = canTrade ? '1' : '0.5';
+    // Intercambio: proponer en mi turno, o reabrir la oferta que me afecta
+    var ofertaMeAfecta = ofertaIntercambio &&
+        (esActorLocalDe(ofertaIntercambio.de) || esActorLocalDe(ofertaIntercambio.para));
+    var puedeIntercambiar = ofertaMeAfecta ||
+        (canTrade && esActorLocalDe(currentPlayer) && !intercambioPendiente() &&
+         !subastaActiva && !cartaPendiente && !rentaPendiente);
+    tradeBtn.disabled = !puedeIntercambiar;
+    tradeBtn.style.opacity = puedeIntercambiar ? '1' : '0.5';
+    tradeBtn.textContent = ofertaMeAfecta ? '🔄 VER OFERTA' : '🔄 INTERCAMBIAR';
+    tradeBtn.title = ofertaMeAfecta
+        ? 'Ver la oferta de intercambio pendiente'
+        : 'Proponer un intercambio en tu turno';
     
     // Botón PASAR TURNO - siempre disponible cuando no es fase de tirar dados
     var nextBtn = document.getElementById('next-btn');
@@ -1871,39 +3208,11 @@ function highlightCurrentPosition() {
 }
 
 function handleBankruptcy(player) {
-    player.bankrupt = true;
-    player.money = 0;
-    
-    for (var i = 0; i < player.properties.length; i++) {
-        var index = player.properties[i];
-        if (boardCells[index].fractional) {
-            delete getParticipaciones(boardCells[index])[player.id];
-            var copropietariosRestantes = Object.keys(boardCells[index].shareOwners);
-            boardCells[index].owner = copropietariosRestantes.length ? Number(copropietariosRestantes[0]) : null;
-        } else {
-            delete boardCells[index].owner;
-            boardCells[index].constructions = 0;
-        }
-        
-        var cell = document.querySelector('[data-index="' + index + '"]');
-        if (cell) {
-            cell.classList.remove('property-owned');
-            // Remover todas las clases de dueño
-            for (var j = 1; j <= 6; j++) {
-                cell.classList.remove('owner-' + j);
-            }
-            var indicator = cell.querySelector('.construction-indicator');
-            if (indicator) indicator.remove();
-        }
-    }
-    player.properties = [];
-    
-    addLogEntry('💀 ' + player.name + ' se declaró en bancarrota');
-    
-    var playerPiece = document.querySelector('.player' + player.id);
-    if (playerPiece) playerPiece.classList.add('bankrupt');
-    
-    updatePlayerDisplay();
+    // Bancarrota definitiva a favor de la banca (suministro, deudas,
+    // monopolios, ficha y victoria se limpian en la eliminación)
+    if (!contadorBancarrotas[player.id]) contadorBancarrotas[player.id] = 0;
+    contadorBancarrotas[player.id] = Math.max(contadorBancarrotas[player.id], 3);
+    eliminarJugadorPorBancarrotas(player.id, 0);
 }
 
 function allPlayersExceptOneBankrupt() {
@@ -1955,14 +3264,19 @@ function addLogEntry(message) {
     log.scrollTop = log.scrollHeight;
 }
 
+
 function initializeProperties() {
     for (var i = 0; i < boardCells.length; i++) {
-        if (boardCells[i].type === 'property') {
+        if (boardCells[i].type === 'property' || boardCells[i].type === 'digital-station') {
             boardCells[i].owner = null;
             boardCells[i].constructions = 0;
+            boardCells[i].hipotecada = false;
             if (boardCells[i].fractional) boardCells[i].shareOwners = {};
         }
     }
+    monopoliosActivos = {};
+    casasDisponibles = 32;
+    hotelesDisponibles = 12;
 }
 
 function initBoard() {
@@ -2061,14 +3375,13 @@ function mostrarPopupSeleccion(titulo, subtitulo, opciones, callback) {
     opcionesEl.innerHTML = '';
     
     callbackSeleccion = callback;
-    
-    // Si solo hay una opción, seleccionarla automáticamente
-    if (opciones.length === 1) {
-        setTimeout(function() {
-            callback(opciones[0]);
-        }, 500);
+    if (!opciones || opciones.length === 0) {
+        addLogEntry('ℹ️ No hay opciones disponibles');
         return;
     }
+
+    // Con una sola opción también se confirma a mano (antes se ejecutaba
+    // sola a los 500 ms sin que el jugador pudiera pensarlo)
     
     // Crear botones para cada opción
     opciones.forEach(function(opcion) {
@@ -2082,11 +3395,11 @@ function mostrarPopupSeleccion(titulo, subtitulo, opciones, callback) {
         }
         
         item.innerHTML = 
-            '<div class="opcion-icono">' + opcion.icono + '</div>' +
+            '<div class="opcion-icono">' + escapeHtml(opcion.icono) + '</div>' +
             '<div class="opcion-info">' +
-                '<div class="opcion-nombre">' + opcion.nombre + '</div>' +
+                '<div class="opcion-nombre">' + escapeHtml(opcion.nombre) + '</div>' +
                 (opcion.precio ? '<div class="opcion-precio">€' + opcion.precio + '</div>' : '') +
-                (opcion.zona ? '<div class="opcion-zona">' + opcion.zona.toUpperCase() + '</div>' : '') +
+                (opcion.zona ? '<div class="opcion-zona">' + escapeHtml(String(opcion.zona).toUpperCase()) + '</div>' : '') +
             '</div>';
         
         item.onclick = function() {
@@ -2124,11 +3437,11 @@ function obtenerOpcionesPropiedades(jugadorId) {
     return opciones;
 }
 
+
 function obtenerOpcionesCartasEspeciales(jugadorId) {
     var player = players[jugadorId - 1];
     var opciones = [];
-    
-    // Cartas de salir de la cárcel (si las implementamos)
+
     if (player.getOutCards && player.getOutCards > 0) {
         for (var i = 0; i < player.getOutCards; i++) {
             opciones.push({
@@ -2139,7 +3452,17 @@ function obtenerOpcionesCartasEspeciales(jugadorId) {
             });
         }
     }
-    
+    var guardadas = cartasEspecialesGuardadas[jugadorId] || [];
+    guardadas.forEach(function(carta) {
+        if (!carta.usada) {
+            opciones.push({
+                id: 'guardada-' + carta.id,
+                nombre: carta.texto,
+                icono: '🃏',
+                tipo: 'carta-especial'
+            });
+        }
+    });
     return opciones;
 }
 
@@ -2168,164 +3491,178 @@ function obtenerJugadoresValidos(excluirJugador) {
 }
 
 // FUNCIONES ESPECÍFICAS PARA CADA ACCIÓN
-function procesarPerderPropiedad(jugadorId) {
+
+function procesarPerderPropiedad(jugadorId, alTerminar) {
     var opciones = obtenerOpcionesPropiedades(jugadorId);
-    
     if (opciones.length === 0) {
         addLogEntry('❌ ' + players[jugadorId-1].name + ' no tiene propiedades que perder');
-        finalizarTurnoAutomatico(800);
+        if (alTerminar) alTerminar(); else finalizarTurnoAutomatico(800);
         return;
     }
-    
-    mostrarPopupSeleccion(
-        'PERDER PROPIEDAD',
-        'Elige la propiedad que quieres perder',
-        opciones,
-        function(opcionSeleccionada) {
-            aplicarPerderPropiedad(jugadorId, opcionSeleccionada.id);
-        }
-    );
+    mostrarPopupSeleccion('PERDER PROPIEDAD', 'Elige la propiedad que quieres perder',
+        opciones, function(opcionSeleccionada) {
+            aplicarPerderPropiedad(jugadorId, opcionSeleccionada.id, alTerminar);
+        });
 }
 
-function procesarRobarPropiedad(jugadorId) {
-    var jugadoresValidos = obtenerJugadoresValidos(jugadorId);
-    
+
+function procesarRobarPropiedad(jugadorId, alTerminar) {
+    var jugadoresValidos = obtenerJugadoresValidos(jugadorId).filter(function(j) {
+        return obtenerOpcionesPropiedades(j.id).length > 0;
+    });
     if (jugadoresValidos.length === 0) {
         addLogEntry('❌ No hay jugadores con propiedades para robar');
-        finalizarTurnoAutomatico(800);
+        if (alTerminar) alTerminar(); else finalizarTurnoAutomatico(800);
         return;
     }
-    
-    mostrarPopupSeleccion(
-        'ROBAR PROPIEDAD',
-        'Elige a quién quieres robarle una propiedad',
-        jugadoresValidos,
-        function(jugadorSeleccionado) {
-            var propiedadesVictima = obtenerOpcionesPropiedades(jugadorSeleccionado.id);
-            
-            mostrarPopupSeleccion(
-                'ROBAR PROPIEDAD',
+    mostrarPopupSeleccion('ROBAR PROPIEDAD', 'Elige a quién quieres robarle una propiedad',
+        jugadoresValidos, function(jugadorSeleccionado) {
+            mostrarPopupSeleccion('ROBAR PROPIEDAD',
                 'Elige la propiedad que quieres robar a ' + jugadorSeleccionado.nombre,
-                propiedadesVictima,
+                obtenerOpcionesPropiedades(jugadorSeleccionado.id),
                 function(propiedadSeleccionada) {
-                    aplicarRobarPropiedad(jugadorId, jugadorSeleccionado.id, propiedadSeleccionada.id);
-                }
-            );
-        }
-    );
+                    aplicarRobarPropiedad(jugadorId, jugadorSeleccionado.id, propiedadSeleccionada.id, alTerminar);
+                });
+        });
 }
 
-function procesarPerderCartaEspecial(jugadorId) {
+
+function procesarPerderCartaEspecial(jugadorId, alTerminar) {
     var opciones = obtenerOpcionesCartasEspeciales(jugadorId);
-    
     if (opciones.length === 0) {
         addLogEntry('❌ ' + players[jugadorId-1].name + ' no tiene cartas especiales que perder');
-        finalizarTurnoAutomatico(800);
+        if (alTerminar) alTerminar(); else finalizarTurnoAutomatico(800);
         return;
     }
-    
-    mostrarPopupSeleccion(
-        'PERDER CARTA ESPECIAL',
-        'Elige la carta especial que quieres perder',
-        opciones,
-        function(opcionSeleccionada) {
-            aplicarPerderCartaEspecial(jugadorId, opcionSeleccionada.id);
-        }
-    );
+    mostrarPopupSeleccion('PERDER CARTA ESPECIAL', 'Elige la carta especial que quieres perder',
+        opciones, function(opcionSeleccionada) {
+            aplicarPerderCartaEspecial(jugadorId, opcionSeleccionada.id, alTerminar);
+        });
 }
 
-function procesarRobarCartaEspecial(jugadorId) {
-    var jugadoresValidos = obtenerJugadoresValidos(jugadorId);
-    
+
+function procesarRobarCartaEspecial(jugadorId, alTerminar) {
+    var jugadoresValidos = obtenerJugadoresValidos(jugadorId).filter(function(j) {
+        return obtenerOpcionesCartasEspeciales(j.id).length > 0;
+    });
     if (jugadoresValidos.length === 0) {
         addLogEntry('❌ No hay jugadores con cartas especiales para robar');
-        finalizarTurnoAutomatico(800);
+        if (alTerminar) alTerminar(); else finalizarTurnoAutomatico(800);
         return;
     }
-    
-    mostrarPopupSeleccion(
-        'ROBAR CARTA ESPECIAL',
-        'Elige a quién quieres robarle una carta especial',
-        jugadoresValidos,
-        function(jugadorSeleccionado) {
-            var cartasVictima = obtenerOpcionesCartasEspeciales(jugadorSeleccionado.id);
-            
-            mostrarPopupSeleccion(
-                'ROBAR CARTA ESPECIAL',
+    mostrarPopupSeleccion('ROBAR CARTA ESPECIAL', 'Elige a quién quieres robarle una carta especial',
+        jugadoresValidos, function(jugadorSeleccionado) {
+            mostrarPopupSeleccion('ROBAR CARTA ESPECIAL',
                 'Elige la carta especial que quieres robar a ' + jugadorSeleccionado.nombre,
-                cartasVictima,
+                obtenerOpcionesCartasEspeciales(jugadorSeleccionado.id),
                 function(cartaSeleccionada) {
-                    aplicarRobarCartaEspecial(jugadorId, jugadorSeleccionado.id, cartaSeleccionada.id);
-                }
-            );
-        }
-    );
+                    aplicarRobarCartaEspecial(jugadorId, jugadorSeleccionado.id, cartaSeleccionada.id, alTerminar);
+                });
+        });
 }
 
 // FUNCIONES DE APLICACIÓN DE EFECTOS
-function aplicarPerderPropiedad(jugadorId, propiedadId) {
+
+function aplicarPerderPropiedad(jugadorId, propiedadId, alTerminar) {
     var player = players[jugadorId - 1];
     var cellData = boardCells[propiedadId];
-    
-    // Remover la propiedad del jugador
+
     player.properties = player.properties.filter(function(prop) {
         return prop !== propiedadId;
     });
-    
-    // Limpiar la propiedad en el tablero
-    delete cellData.owner;
-    cellData.constructions = 0;
+
+    if (cellData.fractional) {
+        // Pierde su participación; los demás copropietarios se quedan
+        delete getParticipaciones(cellData)[jugadorId];
+        recalcularOwnerFraccionada(cellData);
+        if (!cellData.owner) cellData.constructions = 0;
+    } else {
+        delete cellData.owner;
+        cellData.constructions = 0;
+    }
     updateCellDisplay(propiedadId);
-    
+    recalcularMonopolios();
     addLogEntry('🏠💔 ' + player.name + ' perdió ' + cellData.name);
     updatePlayerDisplay();
-    finalizarTurnoAutomatico(800);
+    if (alTerminar) alTerminar(); else finalizarTurnoAutomatico(800);
 }
 
-function aplicarRobarPropiedad(ladronId, victimaId, propiedadId) {
+
+function aplicarRobarPropiedad(ladronId, victimaId, propiedadId, alTerminar) {
     var ladron = players[ladronId - 1];
     var victima = players[victimaId - 1];
     var cellData = boardCells[propiedadId];
-    
-    // Remover la propiedad de la víctima
+
     victima.properties = victima.properties.filter(function(prop) {
         return prop !== propiedadId;
     });
-    
-    // Agregar la propiedad al ladrón
-    ladron.properties.push(propiedadId);
-    cellData.owner = ladronId;
+    if (!Array.isArray(ladron.properties)) ladron.properties = [];
+    if (ladron.properties.indexOf(propiedadId) === -1) {
+        ladron.properties.push(propiedadId);
+    }
+
+    if (cellData.fractional) {
+        // Se transfiere la participación de la víctima al ladrón
+        var participaciones = getParticipaciones(cellData);
+        var porcentajeRobado = Number(participaciones[victimaId]) || 0;
+        delete participaciones[victimaId];
+        if (porcentajeRobado > 0) {
+            participaciones[ladronId] = (Number(participaciones[ladronId]) || 0) + porcentajeRobado;
+        }
+        recalcularOwnerFraccionada(cellData);
+    } else {
+        cellData.owner = ladronId;
+    }
     updateCellDisplay(propiedadId);
-    
+    recalcularMonopolios();
     addLogEntry('🏠🔄 ' + ladron.name + ' robó ' + cellData.name + ' a ' + victima.name);
     updatePlayerDisplay();
-    finalizarTurnoAutomatico(800);
+    checkWinCondition();
+    if (alTerminar) alTerminar(); else finalizarTurnoAutomatico(800);
 }
 
-function aplicarPerderCartaEspecial(jugadorId, cartaId) {
+
+function aplicarPerderCartaEspecial(jugadorId, cartaId, alTerminar) {
     var player = players[jugadorId - 1];
-    
-    if (cartaId.startsWith('salir-carcel')) {
+    if (String(cartaId).indexOf('guardada-') === 0) {
+        var idGuardada = String(cartaId).slice('guardada-'.length);
+        var lista = cartasEspecialesGuardadas[jugadorId] || [];
+        cartasEspecialesGuardadas[jugadorId] = lista.filter(function(c) {
+            return String(c.id) !== idGuardada;
+        });
+        addLogEntry('🃏💔 ' + player.name + ' perdió una carta guardada');
+    } else if (String(cartaId).indexOf('salir-carcel') === 0) {
         player.getOutCards = Math.max(0, (player.getOutCards || 0) - 1);
         addLogEntry('🗝️💔 ' + player.name + ' perdió una carta "Salir de la Cárcel"');
     }
-    
     updatePlayerDisplay();
-    finalizarTurnoAutomatico(800);
+    if (alTerminar) alTerminar(); else finalizarTurnoAutomatico(800);
 }
 
-function aplicarRobarCartaEspecial(ladronId, victimaId, cartaId) {
+
+function aplicarRobarCartaEspecial(ladronId, victimaId, cartaId, alTerminar) {
     var ladron = players[ladronId - 1];
     var victima = players[victimaId - 1];
-    
-    if (cartaId.startsWith('salir-carcel')) {
+    if (String(cartaId).indexOf('guardada-') === 0) {
+        var idGuardada = String(cartaId).slice('guardada-'.length);
+        var listaVictima = cartasEspecialesGuardadas[victimaId] || [];
+        var cartaRobada = null;
+        cartasEspecialesGuardadas[victimaId] = listaVictima.filter(function(c) {
+            if (String(c.id) === idGuardada) { cartaRobada = c; return false; }
+            return true;
+        });
+        if (cartaRobada) {
+            if (!cartasEspecialesGuardadas[ladronId]) cartasEspecialesGuardadas[ladronId] = [];
+            cartasEspecialesGuardadas[ladronId].push(cartaRobada);
+            addLogEntry('🃏🔄 ' + ladron.name + ' robó una carta guardada a ' + victima.name);
+        }
+    } else if (String(cartaId).indexOf('salir-carcel') === 0) {
         victima.getOutCards = Math.max(0, (victima.getOutCards || 0) - 1);
         ladron.getOutCards = (ladron.getOutCards || 0) + 1;
         addLogEntry('🗝️🔄 ' + ladron.name + ' robó una carta "Salir de la Cárcel" a ' + victima.name);
     }
-    
     updatePlayerDisplay();
-    finalizarTurnoAutomatico(800);
+    if (alTerminar) alTerminar(); else finalizarTurnoAutomatico(800);
 }
 
 // ========================================
@@ -2333,19 +3670,30 @@ function aplicarRobarCartaEspecial(ladronId, victimaId, cartaId) {
 // ========================================
 
 // 1. SISTEMA DE SUBASTAS
+
 function iniciarSubasta(posicion) {
     if (subastaActiva) return;
-    
+
     var cellData = boardCells[posicion];
-    if (cellData.owner || cellData.type !== 'property') return;
-    
+    // Se subastan propiedades y estaciones sin dueño. El Parque con
+    // copropietarios no se subasta: las participaciones se compran.
+    var esSubastable = cellData && !cellData.owner &&
+        (cellData.type === 'property' || cellData.type === 'digital-station') &&
+        !(cellData.fractional && Object.keys(getParticipaciones(cellData)).length > 0);
+    if (!esSubastable) {
+        addLogEntry('❌ Esta casilla no se puede subastar');
+        finalizarTurnoAutomatico(800);
+        return;
+    }
+
     subastaActiva = true;
     propiedadEnSubasta = posicion;
     jugadoresSubasta = [];
     pujadorActual = 0;
     pujaActual = 10; // Puja mínima
-    
-    // Añadir todos los jugadores activos a la subasta
+    subastaJugadorTurno = currentPlayer;
+    turnoSubastaActual = currentPlayer;
+
     for (var i = 0; i < players.length; i++) {
         if (!players[i].bankrupt) {
             jugadoresSubasta.push({
@@ -2356,7 +3704,7 @@ function iniciarSubasta(posicion) {
             });
         }
     }
-    
+
     addLogEntry('🔨 SUBASTA iniciada para ' + cellData.name + ' (precio base: €' + cellData.price + ')');
     mostrarPopupSubasta();
 }
@@ -2369,7 +3717,12 @@ function mostrarPopupSubasta() {
     document.getElementById('subasta-precio-base').textContent = 'Precio base: €' + cellData.price;
     document.getElementById('puja-actual').textContent = pujaActual;
     document.getElementById('pujador-actual').textContent = pujadorActual > 0 ? players[pujadorActual - 1].name : '-';
-    
+    var turnoSubastaEl = document.getElementById('turno-subasta-actual');
+    if (turnoSubastaEl) {
+        var pujadorEnTurno = players[(turnoSubastaActual || currentPlayer) - 1];
+        turnoSubastaEl.textContent = pujadorEnTurno ? pujadorEnTurno.name : '-';
+    }
+
     // Mostrar jugadores
     var jugadoresDiv = document.getElementById('jugadores-subasta');
     jugadoresDiv.innerHTML = '';
@@ -2386,115 +3739,120 @@ function mostrarPopupSubasta() {
     popup.style.display = 'flex';
 }
 
+
 function realizarPuja() {
+    if (!subastaActiva) return;
     var nuevaPujaInput = document.getElementById('nueva-puja');
     var nuevaPuja = parseInt(nuevaPujaInput.value);
-    var jugadorActual = players[currentPlayer - 1];
-    
+    // Puja quien tiene el turno de subasta, no currentPlayer
+    var jugadorActual = players[(turnoSubastaActual || currentPlayer) - 1];
+    if (!jugadorActual) return;
+
     if (!nuevaPuja || nuevaPuja <= pujaActual) {
         alert('La puja debe ser mayor a €' + pujaActual);
         return;
     }
-    
     if (nuevaPuja > jugadorActual.money) {
         alert('No tienes suficiente dinero (tienes €' + jugadorActual.money + ')');
         return;
     }
-    
+
     pujaActual = nuevaPuja;
-    pujadorActual = currentPlayer;
+    pujadorActual = jugadorActual.id;
     nuevaPujaInput.value = '';
-    
     addLogEntry('💰 ' + jugadorActual.name + ' puja €' + nuevaPuja);
-    
-    // Actualizar display
     document.getElementById('puja-actual').textContent = pujaActual;
     document.getElementById('pujador-actual').textContent = jugadorActual.name;
-    
-    // Pasar al siguiente jugador
     siguienteJugadorSubasta();
 }
 
+
 function pasarSubasta() {
-    var jugadorActual = players[currentPlayer - 1];
-    
-    // Marcar jugador como pasado
+    if (!subastaActiva) return;
+    var jugadorActual = players[(turnoSubastaActual || currentPlayer) - 1];
+    if (!jugadorActual) return;
+
     for (var i = 0; i < jugadoresSubasta.length; i++) {
-        if (jugadoresSubasta[i].id === currentPlayer) {
+        if (jugadoresSubasta[i].id === jugadorActual.id) {
             jugadoresSubasta[i].pasado = true;
             jugadoresSubasta[i].activo = false;
             break;
         }
     }
-    
     addLogEntry('❌ ' + jugadorActual.name + ' pasa en la subasta');
-    
-    // Verificar si queda solo un jugador activo
+
     var jugadoresActivos = jugadoresSubasta.filter(function(j) { return j.activo && !j.pasado; });
-    
-    if (jugadoresActivos.length <= 1) {
+    // Termina si no queda nadie, o si solo queda el máximo pujador
+    if (jugadoresActivos.length === 0 ||
+        (jugadoresActivos.length === 1 && pujadorActual === jugadoresActivos[0].id)) {
         finalizarSubasta();
     } else {
         siguienteJugadorSubasta();
     }
 }
 
+
 function siguienteJugadorSubasta() {
     var jugadoresActivos = jugadoresSubasta.filter(function(j) { return j.activo && !j.pasado; });
-    
-    if (jugadoresActivos.length <= 1) {
+    if (jugadoresActivos.length === 0 ||
+        (jugadoresActivos.length === 1 && pujadorActual === jugadoresActivos[0].id)) {
         finalizarSubasta();
         return;
     }
-    
-    // Encontrar siguiente jugador activo
+
     var currentIndex = -1;
     for (var i = 0; i < jugadoresSubasta.length; i++) {
-        if (jugadoresSubasta[i].id === currentPlayer) {
+        if (jugadoresSubasta[i].id === turnoSubastaActual) {
             currentIndex = i;
             break;
         }
     }
-    
     var nextIndex = (currentIndex + 1) % jugadoresSubasta.length;
     while (jugadoresSubasta[nextIndex].pasado || !jugadoresSubasta[nextIndex].activo) {
         nextIndex = (nextIndex + 1) % jugadoresSubasta.length;
     }
-    
-    currentPlayer = jugadoresSubasta[nextIndex].id;
+    // Solo cambia el turno de puja; currentPlayer queda intacto
+    turnoSubastaActual = jugadoresSubasta[nextIndex].id;
     mostrarPopupSubasta();
 }
 
+
 function finalizarSubasta() {
     var cellData = boardCells[propiedadEnSubasta];
-    
-    if (pujadorActual > 0) {
+    var posicionSubasta = propiedadEnSubasta;
+
+    if (cellData && pujadorActual > 0) {
         var ganador = players[pujadorActual - 1];
         ganador.money -= pujaActual;
-        ganador.properties.push(propiedadEnSubasta);
+        if (!Array.isArray(ganador.properties)) ganador.properties = [];
+        if (ganador.properties.indexOf(posicionSubasta) === -1) {
+            ganador.properties.push(posicionSubasta);
+        }
+        if (cellData.fractional) {
+            // Ganar el Parque sin copropietarios = 100% en participaciones
+            cellData.shareOwners = {};
+            cellData.shareOwners[pujadorActual] = 100;
+        }
         cellData.owner = pujadorActual;
         cellData.constructions = 0;
-        
-        var cell = document.querySelector('[data-index="' + propiedadEnSubasta + '"]');
-        if (cell) {
-            cell.classList.add('property-owned');
-            cell.classList.add('owner-' + pujadorActual);
-        }
-        
         addLogEntry('🏆 ' + ganador.name + ' ganó la subasta de ' + cellData.name + ' por €' + pujaActual);
-        updateCellDisplay(propiedadEnSubasta);
-        verificarMonopolio(cellData.zone, pujadorActual);
-    } else {
+        updateCellDisplay(posicionSubasta);
+        if (cellData.zone) verificarMonopolio(cellData.zone, pujadorActual);
+        checkWinCondition();
+    } else if (cellData) {
         addLogEntry('🚫 Subasta de ' + cellData.name + ' terminó sin ganador');
     }
-    
-    // Limpiar variables de subasta
+
     subastaActiva = false;
     propiedadEnSubasta = null;
     jugadoresSubasta = [];
     pujadorActual = 0;
     pujaActual = 0;
-    
+    turnoSubastaActual = null;
+    // El turno sigue siendo de quien cayó en la casilla
+    if (subastaJugadorTurno) currentPlayer = subastaJugadorTurno;
+    subastaJugadorTurno = null;
+
     document.getElementById('popup-subasta').style.display = 'none';
     updatePlayerDisplay();
     finalizarTurnoAutomatico(800);
@@ -2523,32 +3881,61 @@ function pagarCarcel() {
 }
 
 // 3. VERIFICAR MONOPOLIO DE ZONAS
+
 function verificarMonopolio(zona, jugadorId) {
     if (!zona) return;
-    
-    var propiedadesZona = [];
-    var propiedadesJugador = 0;
-    
-    // Contar propiedades de la zona
-    for (var i = 0; i < boardCells.length; i++) {
-        if (boardCells[i].zone === zona && boardCells[i].type === 'property') {
-            propiedadesZona.push(i);
-            if (boardCells[i].owner === jugadorId) {
-                propiedadesJugador++;
-            }
+    var propiedadesZona = boardCells.filter(function(cellData) {
+        return cellData.zone === zona && cellData.type === 'property';
+    });
+    // Una zona de una sola propiedad (hoteles) no da monopolio al comprarla
+    if (propiedadesZona.length < 2) return;
+    // Monopolio = todas las de la zona; en el Parque exige el 100%
+    var duenoCompleto = function(cellData, id) {
+        return cellData.owner === id &&
+            (!cellData.fractional || getParticipaciones(cellData)[id] === 100);
+    };
+    var tieneMonopolio = propiedadesZona.every(function(cellData) {
+        return duenoCompleto(cellData, jugadorId);
+    });
+    if (tieneMonopolio) {
+        if (monopoliosActivos[zona] !== jugadorId) {
+            monopoliosActivos[zona] = jugadorId;
+            addLogEntry('🏆 ' + players[jugadorId - 1].name + ' tiene MONOPOLIO de zona ' + zona.toUpperCase() + '!');
+            addLogEntry('💰 Alquiler DOBLE en propiedades sin construcciones de esta zona');
         }
+    } else if (monopoliosActivos[zona] === jugadorId) {
+        // Se revoca al perder/robar una propiedad de la zona
+        delete monopoliosActivos[zona];
+        addLogEntry('📉 ' + players[jugadorId - 1].name + ' perdió el monopolio de ' + zona.toUpperCase());
     }
-    
-    // Verificar si tiene monopolio completo
-    if (propiedadesJugador === propiedadesZona.length) {
-        monopoliosActivos[zona] = jugadorId;
-        addLogEntry('🏆 ' + players[jugadorId - 1].name + ' tiene MONOPOLIO de zona ' + zona.toUpperCase() + '!');
-        addLogEntry('💰 Alquiler DOBLE en propiedades sin construcciones de esta zona');
-    }
+}
+
+// Recalcula monopolios de todas las zonas (tras perder/robar/eliminar)
+function recalcularMonopolios() {
+    var zonas = {};
+    boardCells.forEach(function(cellData) {
+        if (cellData.zone && cellData.type === 'property') zonas[cellData.zone] = true;
+    });
+    Object.keys(zonas).forEach(function(zona) {
+        var duenoMonopolio = null;
+        players.forEach(function(player) {
+            var deLaZona = boardCells.filter(function(c) {
+                return c.zone === zona && c.type === 'property';
+            });
+            var completo = deLaZona.length >= 2 && deLaZona.every(function(c) {
+                return c.owner === player.id &&
+                    (!c.fractional || getParticipaciones(c)[player.id] === 100);
+            });
+            if (completo) duenoMonopolio = player.id;
+        });
+        if (duenoMonopolio) monopoliosActivos[zona] = duenoMonopolio;
+        else delete monopoliosActivos[zona];
+    });
 }
 
 // 4. CALCULAR ALQUILER CON MONOPOLIO Y UTILITIES
 function calculateRentAdvanced(cellData, position) {
+    if (cellData.hipotecada) return 0;
     if (cellData.type === 'utility') {
         return calculateUtilityRent(cellData, position);
     }
@@ -2559,7 +3946,12 @@ function calculateRentAdvanced(cellData, position) {
     if (cellData.constructions === 0 && cellData.zone && monopoliosActivos[cellData.zone] === cellData.owner) {
         baseRent *= 2;
     }
-    
+    // Efectos de carta del propietario
+    var propietario = cellData.owner ? players[cellData.owner - 1] : null;
+    if (propietario) {
+        if (propietario.turnosAlquilerDoble > 0) baseRent *= 2;
+        if (propietario.bonoConstruccionDoble && cellData.constructions > 0) baseRent *= 2;
+    }
     return baseRent;
 }
 
@@ -2580,59 +3972,428 @@ function calculateUtilityRent(cellData, position) {
 }
 
 // 5. SISTEMA DE INTERCAMBIO
+// Oferta única sincronizada en estadoExtra.intercambio. Quien propone está
+// en su turno y queda en pausa; el destinatario acepta o rechaza desde su
+// cliente. Al aceptar se revalida TODO antes de mover nada: si algo ya no
+// cuadra (propiedad vendida/perdida, dinero insuficiente, carta usada,
+// turno saltado por desconexión) la oferta se rechaza sin tocar bienes.
+
+function jugadoresElegiblesIntercambio() {
+    return players.filter(function(p) {
+        if (p.id === currentPlayer || p.bankrupt) return false;
+        // No se negocia con quien está controlado ni con quien me controla:
+        // sería negociar consigo mismo a través del otro cliente
+        if (controlTurnos && controlTurnos.turnosRestantes > 0 &&
+            (controlTurnos.objetivoId === p.id ||
+            (controlTurnos.objetivoId === currentPlayer &&
+             controlTurnos.controladorId === p.id))) return false;
+        return true;
+    });
+}
+
 function iniciarIntercambio() {
-    if (intercambioActivo) {
-        addLogEntry('❌ Ya hay un intercambio activo');
+    if (gameState !== 'playing') return;
+    // Si hay una oferta que me afecta, el botón la reabre
+    if (ofertaIntercambio && (esActorLocalDe(ofertaIntercambio.de) ||
+            esActorLocalDe(ofertaIntercambio.para))) {
+        intercambioDescartadoLocal = null;
+        mostrarPopupIntercambio();
         return;
     }
-    
-    var jugadoresDisponibles = [];
-    for (var i = 0; i < players.length; i++) {
-        if (!players[i].bankrupt && players[i].id !== currentPlayer) {
-            jugadoresDisponibles.push({
-                id: players[i].id,
-                nombre: players[i].name,
-                icono: '👤',
-                tipo: 'jugador'
+    if (intercambioPendiente()) {
+        alert('🔄 Ya hay una oferta de intercambio pendiente entre otros jugadores.');
+        return;
+    }
+    if (!esActorLocalDe(currentPlayer)) {
+        alert('🔄 Solo puedes proponer un intercambio en tu turno.');
+        return;
+    }
+    if (subastaActiva || cartaPendiente || rentaPendiente) {
+        alert('🔄 Resuelve primero la acción pendiente antes de intercambiar.');
+        return;
+    }
+    var elegibles = jugadoresElegiblesIntercambio();
+    if (!elegibles.length) {
+        alert('🔄 No hay jugadores con los que intercambiar ahora.');
+        return;
+    }
+    if (!borradorDestinoIntercambio ||
+            !elegibles.some(function(p) { return p.id === borradorDestinoIntercambio; })) {
+        borradorDestinoIntercambio = elegibles[0].id;
+    }
+    mostrarFormularioIntercambio();
+}
+
+function listaIntercambioHtml(titulo, jugadorId, prefijo) {
+    var jugador = players[jugadorId - 1];
+    var html = '<div class="oferta-lado"><h4>' + escapeHtml(titulo) + '</h4>';
+    var propiedades = (jugador.properties || []).slice();
+    if (!propiedades.length) {
+        html += '<div class="intercambio-vacio">Sin propiedades</div>';
+    }
+    propiedades.forEach(function(pos) {
+        var cellData = boardCells[pos];
+        if (!cellData) return;
+        var conMejoras = (cellData.constructions || 0) > 0;
+        var detalle = cellData.fractional
+            ? ' (' + (getParticipaciones(cellData)[jugadorId] || 0) + '%)' : '';
+        if (cellData.hipotecada) detalle += ' 🏦 hipotecada';
+        if (conMejoras) detalle += ' — vende las mejoras antes';
+        html += '<label class="intercambio-item">' +
+            '<input type="checkbox" name="' + prefijo + '-prop" value="' + pos + '"' +
+            (conMejoras ? ' disabled' : '') + '> ' +
+            escapeHtml(cellData.name) + escapeHtml(detalle) + '</label>';
+    });
+    var cartas = (cartasEspecialesGuardadas[jugadorId] || [])
+        .filter(function(c) { return !c.usada; });
+    cartas.forEach(function(carta) {
+        html += '<label class="intercambio-item">' +
+            '<input type="checkbox" name="' + prefijo + '-carta" value="' +
+            escapeHtml(String(carta.id)) + '"> 🃏 ' + escapeHtml(carta.texto) + '</label>';
+    });
+    html += '<label class="intercambio-dinero">Dinero € ' +
+        '<input type="number" id="' + prefijo + '-dinero" min="0" step="10" value="0" ' +
+        'max="' + Math.max(0, jugador.money) + '"> (tiene €' + jugador.money + ')</label>';
+    html += '</div>';
+    return html;
+}
+
+function mostrarFormularioIntercambio() {
+    var popup = document.getElementById('popup-intercambio');
+    var contenido = document.getElementById('intercambio-contenido');
+    var controles = document.getElementById('intercambio-controles');
+    var elegibles = jugadoresElegiblesIntercambio();
+    var destino = players[borradorDestinoIntercambio - 1];
+    document.getElementById('jugador1-intercambio').textContent =
+        players[currentPlayer - 1].name;
+    document.getElementById('jugador2-intercambio').textContent =
+        destino ? destino.name : '';
+    var opcionesDestino = elegibles.map(function(p) {
+        return '<option value="' + p.id + '"' +
+            (p.id === borradorDestinoIntercambio ? ' selected' : '') + '>' +
+            escapeHtml(p.name) + '</option>';
+    }).join('');
+    contenido.innerHTML =
+        '<label class="intercambio-destino">Intercambiar con: ' +
+        '<select id="intercambio-destino">' + opcionesDestino + '</select></label>' +
+        '<p class="intercambio-nota">Tu turno quedará en pausa hasta que responda ' +
+        '(o canceles la oferta). Las propiedades con mejoras no se pueden ' +
+        'intercambiar; las hipotecadas pasan con su hipoteca.</p>' +
+        '<div class="intercambio-ofertas">' +
+        listaIntercambioHtml('Tú ofreces', currentPlayer, 'ofrece') +
+        listaIntercambioHtml('Tú pides', borradorDestinoIntercambio, 'pide') +
+        '</div>';
+    controles.innerHTML =
+        '<button type="button" onclick="enviarOfertaIntercambio()">📤 ENVIAR OFERTA</button>' +
+        '<button type="button" onclick="cerrarIntercambio()">🚪 CERRAR</button>';
+    var select = document.getElementById('intercambio-destino');
+    if (select) {
+        select.onchange = function() {
+            borradorDestinoIntercambio = Number(select.value);
+            mostrarFormularioIntercambio();
+        };
+    }
+    popup.style.display = 'flex';
+}
+
+function leerLadoIntercambio(prefijo) {
+    var propiedades = Array.prototype.slice
+        .call(document.querySelectorAll('input[name="' + prefijo + '-prop"]:checked'))
+        .map(function(el) { return Number(el.value); });
+    var cartas = Array.prototype.slice
+        .call(document.querySelectorAll('input[name="' + prefijo + '-carta"]:checked'))
+        .map(function(el) { return el.value; });
+    var dineroEl = document.getElementById(prefijo + '-dinero');
+    var dinero = dineroEl ? Math.floor(Number(dineroEl.value) || 0) : 0;
+    return { propiedades: propiedades, dinero: dinero, cartas: cartas };
+}
+
+function ladoVacioIntercambio(lado) {
+    return !lado.propiedades.length && !lado.cartas.length && !(lado.dinero > 0);
+}
+
+// Devuelve un mensaje de error o null si la oferta es ejecutable ahora
+function validarIntercambio(oferta) {
+    if (!oferta) return 'No hay oferta';
+    var de = players[oferta.de - 1];
+    var para = players[oferta.para - 1];
+    if (!de || !para || de.id === para.id) return 'Jugadores no válidos';
+    if (de.bankrupt || para.bankrupt) return 'Un jugador está eliminado';
+    if (oferta.de !== currentPlayer) {
+        return 'El turno de quien propuso ya pasó';
+    }
+    if (controlTurnos && controlTurnos.turnosRestantes > 0 &&
+            controlTurnos.objetivoId === oferta.para) {
+        return 'El destinatario está controlado por otro jugador';
+    }
+    var lados = [
+        { jugador: de, lado: oferta.ofrece },
+        { jugador: para, lado: oferta.pide }
+    ];
+    for (var i = 0; i < lados.length; i++) {
+        var jugador = lados[i].jugador;
+        var lado = lados[i].lado || {};
+        if (!Number.isInteger(lado.dinero) || lado.dinero < 0) {
+            return 'Cantidad de dinero no válida';
+        }
+        if (lado.dinero > jugador.money) {
+            return jugador.name + ' ya no tiene €' + lado.dinero;
+        }
+        var vistas = {};
+        var propiedades = lado.propiedades || [];
+        for (var j = 0; j < propiedades.length; j++) {
+            var pos = propiedades[j];
+            if (vistas[pos]) return 'Propiedad repetida en la oferta';
+            vistas[pos] = true;
+            var cellData = boardCells[pos];
+            if (!cellData) return 'Propiedad inexistente en la oferta';
+            var esSuya = cellData.fractional
+                ? (getParticipaciones(cellData)[jugador.id] || 0) > 0
+                : cellData.owner === jugador.id;
+            if (!esSuya) {
+                return jugador.name + ' ya no tiene ' + cellData.name;
+            }
+            if ((cellData.constructions || 0) > 0) {
+                return cellData.name + ' tiene mejoras: véndelas antes de intercambiar';
+            }
+        }
+        var cartas = lado.cartas || [];
+        var mano = cartasEspecialesGuardadas[jugador.id] || [];
+        for (var k = 0; k < cartas.length; k++) {
+            var existe = mano.some(function(c) {
+                return String(c.id) === String(cartas[k]) && !c.usada;
             });
+            if (!existe) return jugador.name + ' ya no tiene una carta de la oferta';
         }
     }
-    
-    if (jugadoresDisponibles.length === 0) {
-        addLogEntry('❌ No hay jugadores disponibles para intercambiar');
+    if (ladoVacioIntercambio(oferta.ofrece) && ladoVacioIntercambio(oferta.pide)) {
+        return 'La oferta está vacía';
+    }
+    return null;
+}
+
+function enviarOfertaIntercambio() {
+    if (intercambioPendiente()) return;
+    if (!esActorLocalDe(currentPlayer)) return;
+    var oferta = {
+        id: 'oferta-' + Date.now() + '-' + Math.floor(Math.random() * 1e9),
+        de: currentPlayer,
+        para: borradorDestinoIntercambio,
+        ofrece: leerLadoIntercambio('ofrece'),
+        pide: leerLadoIntercambio('pide'),
+        estado: 'pendiente',
+        version: 1,
+        creadaEn: Date.now(),
+        // En multijugador caduca para no dejar la partida en pausa si el
+        // destinatario se desconecta; en local no caduca
+        expiraEn: esMultijugador() ? Date.now() + 90000 : null,
+        motivo: null
+    };
+    var error = validarIntercambio(oferta);
+    if (error) {
+        alert('🔄 ' + error);
         return;
     }
-    
-    mostrarPopupSeleccion(
-        'INICIAR INTERCAMBIO',
-        'Elige con quién quieres intercambiar',
-        jugadoresDisponibles,
-        function(jugadorSeleccionado) {
-            jugadorIntercambio1 = currentPlayer;
-            jugadorIntercambio2 = jugadorSeleccionado.id;
-            intercambioActivo = true;
-            mostrarPopupIntercambio();
-        }
-    );
+    ofertaIntercambio = oferta;
+    intercambioActivo = true;
+    jugadorIntercambio1 = oferta.de;
+    jugadorIntercambio2 = oferta.para;
+    intercambioDescartadoLocal = null;
+    addLogEntry('🔄 ' + players[oferta.de - 1].name + ' propone un intercambio a ' +
+        players[oferta.para - 1].name);
+    mostrarPopupIntercambio();
+    updateButtonStates();
+}
+
+function resumenLadoIntercambio(jugadorId, lado) {
+    var partes = [];
+    (lado.propiedades || []).forEach(function(pos) {
+        var cellData = boardCells[pos];
+        if (!cellData) return;
+        var detalle = cellData.fractional
+            ? ' (' + (getParticipaciones(cellData)[jugadorId] || 0) + '%)' : '';
+        if (cellData.hipotecada) detalle += ' 🏦 hipotecada';
+        partes.push('🏠 ' + cellData.name + detalle);
+    });
+    (lado.cartas || []).forEach(function(cartaId) {
+        var mano = cartasEspecialesGuardadas[jugadorId] || [];
+        var carta = mano.filter(function(c) {
+            return String(c.id) === String(cartaId);
+        })[0];
+        partes.push('🃏 ' + (carta ? carta.texto : 'Carta guardada'));
+    });
+    if (lado.dinero > 0) partes.push('💰 €' + lado.dinero);
+    return partes.length ? partes.join('<br>') : '<em>Nada</em>';
 }
 
 function mostrarPopupIntercambio() {
     var popup = document.getElementById('popup-intercambio');
-    var jugador1 = players[jugadorIntercambio1 - 1];
-    var jugador2 = players[jugadorIntercambio2 - 1];
-    
-    document.getElementById('jugador1-intercambio').textContent = jugador1.name;
-    document.getElementById('jugador2-intercambio').textContent = jugador2.name;
-    
+    if (!popup) return;
+    if (!ofertaIntercambio) {
+        popup.style.display = 'none';
+        return;
+    }
+    var oferta = ofertaIntercambio;
+    var de = players[oferta.de - 1];
+    var para = players[oferta.para - 1];
+    if (!de || !para) {
+        popup.style.display = 'none';
+        return;
+    }
+    document.getElementById('jugador1-intercambio').textContent = de.name;
+    document.getElementById('jugador2-intercambio').textContent = para.name;
+    var contenido = document.getElementById('intercambio-contenido');
+    var controles = document.getElementById('intercambio-controles');
+    var resumen = '<div class="intercambio-ofertas">' +
+        '<div class="oferta-lado"><h4>' + escapeHtml(de.name) + ' ofrece:</h4>' +
+        resumenLadoIntercambio(oferta.de, oferta.ofrece) + '</div>' +
+        '<div class="oferta-lado"><h4>' + escapeHtml(para.name) + ' entrega:</h4>' +
+        resumenLadoIntercambio(oferta.para, oferta.pide) + '</div></div>';
+
+    if (oferta.estado === 'pendiente') {
+        if (esActorLocalDe(oferta.para)) {
+            contenido.innerHTML = '<p class="intercambio-nota">' +
+                escapeHtml(de.name) + ' te propone este intercambio:</p>' + resumen;
+            controles.innerHTML =
+                '<button type="button" onclick="aceptarIntercambio()">✅ ACEPTAR</button>' +
+                '<button type="button" onclick="rechazarIntercambio()">❌ RECHAZAR</button>' +
+                '<button type="button" onclick="cerrarIntercambio()">⏳ DECIDIR LUEGO</button>';
+        } else if (esActorLocalDe(oferta.de)) {
+            contenido.innerHTML = '<p class="intercambio-nota">⏳ Esperando la respuesta de ' +
+                escapeHtml(para.name) + '. Tu turno está en pausa.</p>' + resumen;
+            controles.innerHTML =
+                '<button type="button" onclick="cancelarIntercambio()">🚫 CANCELAR OFERTA</button>' +
+                '<button type="button" onclick="cerrarIntercambio()">🚪 CERRAR</button>';
+        } else {
+            popup.style.display = 'none';
+            return;
+        }
+    } else {
+        var textoEstado = {
+            aceptada: '✅ Intercambio aceptado y ejecutado.',
+            rechazada: '❌ Intercambio rechazado.',
+            cancelada: '🚫 Oferta cancelada.'
+        }[oferta.estado] || oferta.estado;
+        if (oferta.motivo) textoEstado += ' ' + oferta.motivo;
+        contenido.innerHTML = '<p class="intercambio-nota">' +
+            escapeHtml(textoEstado) + '</p>' + resumen;
+        controles.innerHTML =
+            '<button type="button" onclick="cerrarIntercambioFinal()">🚪 CERRAR</button>';
+    }
     popup.style.display = 'flex';
 }
 
+// Al aplicar estado sincronizado: mostrar/ocultar según mi papel, sin
+// reabrir lo que ya cerré en este cliente (el botón INTERCAMBIAR reabre)
+function actualizarPopupIntercambioDesdeSync() {
+    var popup = document.getElementById('popup-intercambio');
+    if (!popup) return;
+    if (!ofertaIntercambio) {
+        popup.style.display = 'none';
+        return;
+    }
+    var clave = ofertaIntercambio.id + ':' + ofertaIntercambio.version;
+    var meAfecta = esActorLocalDe(ofertaIntercambio.de) ||
+        esActorLocalDe(ofertaIntercambio.para);
+    if (!meAfecta || intercambioDescartadoLocal === clave) {
+        popup.style.display = 'none';
+        return;
+    }
+    mostrarPopupIntercambio();
+}
+
+function resolverIntercambio(estado, motivo) {
+    if (!ofertaIntercambio) return;
+    ofertaIntercambio.estado = estado;
+    ofertaIntercambio.motivo = motivo || null;
+    ofertaIntercambio.version = (ofertaIntercambio.version || 1) + 1;
+    intercambioActivo = false;
+    intercambioDescartadoLocal = null;
+    mostrarPopupIntercambio();
+    updatePlayerDisplay();
+}
+
+function aceptarIntercambio() {
+    if (!intercambioPendiente() || !esActorLocalDe(ofertaIntercambio.para)) return;
+    var oferta = ofertaIntercambio;
+    var error = validarIntercambio(oferta);
+    if (error) {
+        addLogEntry('🔄 Intercambio no ejecutado: ' + error);
+        resolverIntercambio('rechazada', error);
+        return;
+    }
+    var de = players[oferta.de - 1];
+    var para = players[oferta.para - 1];
+    // Todo validado: ahora se mueve todo de una vez
+    de.money += oferta.pide.dinero - oferta.ofrece.dinero;
+    para.money += oferta.ofrece.dinero - oferta.pide.dinero;
+    oferta.ofrece.propiedades.forEach(function(pos) {
+        transferirPropiedadDirecta(oferta.de, oferta.para, pos, { voluntario: true });
+    });
+    oferta.pide.propiedades.forEach(function(pos) {
+        transferirPropiedadDirecta(oferta.para, oferta.de, pos, { voluntario: true });
+    });
+    function moverCartas(desdeId, haciaId, cartaIds) {
+        if (!cartaIds.length) return;
+        var manoDesde = cartasEspecialesGuardadas[desdeId] || [];
+        if (!cartasEspecialesGuardadas[haciaId]) cartasEspecialesGuardadas[haciaId] = [];
+        cartaIds.forEach(function(cartaId) {
+            var indice = manoDesde.findIndex(function(c) {
+                return String(c.id) === String(cartaId);
+            });
+            if (indice !== -1) {
+                cartasEspecialesGuardadas[haciaId].push(manoDesde.splice(indice, 1)[0]);
+            }
+        });
+        cartasEspecialesGuardadas[desdeId] = manoDesde;
+    }
+    moverCartas(oferta.de, oferta.para, oferta.ofrece.cartas);
+    moverCartas(oferta.para, oferta.de, oferta.pide.cartas);
+    recalcularMonopolios();
+    addLogEntry('✅ Intercambio ejecutado entre ' + de.name + ' y ' + para.name);
+    pagarDeudas(de.id);
+    pagarDeudas(para.id);
+    checkWinCondition();
+    resolverIntercambio('aceptada');
+}
+
+function rechazarIntercambio() {
+    if (!intercambioPendiente() || !esActorLocalDe(ofertaIntercambio.para)) return;
+    addLogEntry('❌ ' + players[ofertaIntercambio.para - 1].name +
+        ' rechazó el intercambio');
+    resolverIntercambio('rechazada');
+}
+
+function cancelarIntercambio() {
+    if (!intercambioPendiente() || !esActorLocalDe(ofertaIntercambio.de)) return;
+    addLogEntry('🚫 ' + players[ofertaIntercambio.de - 1].name +
+        ' canceló su oferta de intercambio');
+    resolverIntercambio('cancelada');
+}
+
+// Cierre local (no sincroniza): la oferta sigue viva y se puede reabrir
 function cerrarIntercambio() {
+    if (ofertaIntercambio) {
+        intercambioDescartadoLocal =
+            ofertaIntercambio.id + ':' + ofertaIntercambio.version;
+    }
+    document.getElementById('popup-intercambio').style.display = 'none';
+}
+
+// Cierre definitivo de una oferta ya resuelta (sincroniza la limpieza)
+function cerrarIntercambioFinal() {
+    ofertaIntercambio = null;
     intercambioActivo = false;
     jugadorIntercambio1 = null;
     jugadorIntercambio2 = null;
-    ofertaIntercambio = null;
+    intercambioDescartadoLocal = null;
     document.getElementById('popup-intercambio').style.display = 'none';
+    updateButtonStates();
+}
+
+// Compatibilidad con el popup antiguo
+function añadirAOferta(jugador) {
+    iniciarIntercambio();
 }
 
 // 6. CARTAS GUARDABLES
@@ -2643,8 +4404,13 @@ function inicializarCartasGuardadas() {
 }
 
 function mostrarCartasGuardadas() {
-    var jugador = players[currentPlayer - 1];
-    var cartas = cartasEspecialesGuardadas[currentPlayer] || [];
+    // Mis cartas (en multijugador no las del jugador en turno); usarlas
+    // solo en mi turno o en el turno que controlo
+    var miId = idJugadorLocal() || currentPlayer;
+    var jugador = players[miId - 1];
+    var cartas = cartasEspecialesGuardadas[miId] || [];
+    var puedoUsar = miId === currentPlayer && esActorLocalDe(miId) &&
+        !accionBloqueadaPorIntercambio();
     
     var popup = document.getElementById('popup-cartas-guardadas');
     var lista = document.getElementById('cartas-lista');
@@ -2657,12 +4423,14 @@ function mostrarCartasGuardadas() {
         cartas.forEach(function(carta) {
             var div = document.createElement('div');
             div.className = 'carta-guardada' + (carta.usada ? ' usada' : '');
-            div.innerHTML = '<strong>' + carta.tipo + '</strong><br>' + carta.texto;
+            div.innerHTML = '<strong>' + escapeHtml(carta.tipo) + '</strong><br>' + escapeHtml(carta.texto);
             
-            if (!carta.usada) {
+            if (!carta.usada && puedoUsar) {
                 div.onclick = function() {
                     usarCartaGuardada(carta.id);
                 };
+            } else if (!carta.usada) {
+                div.innerHTML += '<br><small>Solo puedes usarla en tu turno</small>';
             }
             
             lista.appendChild(div);
@@ -2676,17 +4444,33 @@ function cerrarCartasGuardadas() {
     document.getElementById('popup-cartas-guardadas').style.display = 'none';
 }
 
+
 function usarCartaGuardada(cartaId) {
+    if (!esActorLocalDe(currentPlayer) || accionBloqueadaPorIntercambio()) return;
     var cartas = cartasEspecialesGuardadas[currentPlayer] || [];
-    var carta = cartas.find(function(c) { return c.id === cartaId; });
-    
-    if (!carta || carta.usada) return;
-    
-    carta.usada = true;
-    aplicarEfectoCarta(carta.texto, carta.tipo, currentPlayer);
+    var indice = -1;
+    for (var i = 0; i < cartas.length; i++) {
+        if (cartas[i].id === cartaId) { indice = i; break; }
+    }
+    if (indice === -1 || cartas[indice].usada) return;
+    var carta = cartas[indice];
+    var jugador = players[currentPlayer - 1];
+
+    // El bono de cárcel no se gasta si no estás retenido
+    if (carta.texto.indexOf('Bono de movilidad') !== -1 && !jugador.inJail) {
+        addLogEntry('ℹ️ Guarda el bono para cuando estés en Retención Municipal');
+        cerrarCartasGuardadas();
+        return;
+    }
+
+    // Se retira de la mano antes de aplicar: un solo uso, sin re-guardado
+    cartas.splice(indice, 1);
     cerrarCartasGuardadas();
-    
-    addLogEntry('🃏 ' + players[currentPlayer - 1].name + ' usó carta guardada: ' + carta.tipo);
+    addLogEntry('🃏 ' + jugador.name + ' usó carta guardada: ' + carta.tipo);
+    aplicarEfectoCarta(carta.texto, carta.tipo, currentPlayer, {
+        desdeGuardada: true,
+        noFinalizarTurno: turnPhase === 'roll'
+    });
 }
 
 function guardarCarta(jugadorId, carta, tipo) {
@@ -2721,7 +4505,7 @@ function usarConstruccion(tipo) {
         casasDisponibles--;
     } else if (tipo === 'hotel' && hotelesDisponibles > 0) {
         hotelesDisponibles--;
-        casasDisponibles += 4; // Devolver 4 casas al construir hotel
+        casasDisponibles += 3; // El complejo premium sustituye a las 3 casas
     }
 }
 
@@ -2825,10 +4609,11 @@ function handleTaxAdvanced(player, cellData) {
 function calcularPatrimonio(player) {
     var total = player.money;
     
-    // Sumar valor de propiedades
+    // Sumar valor de propiedades (hipotecada vale su precio menos la hipoteca)
     for (var i = 0; i < player.properties.length; i++) {
         var cellData = boardCells[player.properties[i]];
-        total += cellData.price;
+        total += valorPropiedadParaJugador(cellData, player.id);
+        if (cellData.hipotecada) total -= valorHipoteca(cellData);
         
         // Sumar valor de construcciones
         if (cellData.constructions > 0) {
@@ -2840,26 +4625,6 @@ function calcularPatrimonio(player) {
     }
     
     return total;
-}
-
-// FUNCIONES ADICIONALES PARA INTERCAMBIO
-function añadirAOferta(jugador) {
-    // Implementación básica del intercambio
-    addLogEntry('🔄 Sistema de intercambio en desarrollo');
-}
-
-function enviarOfertaIntercambio() {
-    addLogEntry('📤 Oferta de intercambio enviada');
-}
-
-function aceptarIntercambio() {
-    addLogEntry('✅ Intercambio aceptado');
-    cerrarIntercambio();
-}
-
-function rechazarIntercambio() {
-    addLogEntry('❌ Intercambio rechazado');
-    cerrarIntercambio();
 }
 
 // SISTEMA DE POPUPS DE OPCIONES DE CASILLA
@@ -2905,15 +4670,23 @@ function mostrarOpcionesCasilla(player, cellData, position) {
             botonesContainer.appendChild(btnComprar);
         }
         
-        var btnSubasta = crearBotonOpcion('🔨 INICIAR SUBASTA', 'subasta', function() {
-            cerrarOpcionesCasilla();
-            iniciarSubasta(position);
-        });
-        botonesContainer.appendChild(btnSubasta);
-        
+        // Subasta solo sin dueño y sin copropietarios (Parque se compra por %)
+        var hayCopropietarios = cellData.fractional &&
+            Object.keys(getParticipaciones(cellData)).length > 0;
+        if (!cellData.owner && !hayCopropietarios) {
+            var btnSubasta = crearBotonOpcion('🔨 INICIAR SUBASTA', 'subasta', function() {
+                cerrarOpcionesCasilla();
+                iniciarSubasta(position);
+            });
+            botonesContainer.appendChild(btnSubasta);
+        }
+
     } else if (cellData.owner === player.id) {
-        // Propiedad propia
-        if (cellData.zone && cellData.constructions < 4) {
+        // Propiedad propia: construir exige control completo (100% en Parque)
+        var controlCompletoOpciones = !cellData.fractional ||
+            getParticipaciones(cellData)[player.id] === 100;
+        if (controlCompletoOpciones && cellData.zone && cellData.constructions < 4 &&
+                !cellData.hipotecada) {
             var zone = zoneData[cellData.zone];
             if (zone && player.money >= zone.mentorCost) {
                 var btnConstruir = crearBotonOpcion('🏗️ CONSTRUIR MENTORÍA (€' + zone.mentorCost + ')', 'construir', function() {
@@ -2923,8 +4696,36 @@ function mostrarOpcionesCasilla(player, cellData, position) {
                 botonesContainer.appendChild(btnConstruir);
             }
         }
-        
-
+        if (cellData.constructions > 0 && cellData.zone && zoneData[cellData.zone]) {
+            var reembolsoOpcion = Math.floor(
+                cellData.constructions * zoneData[cellData.zone].mentorCost / 2);
+            botonesContainer.appendChild(crearBotonOpcion(
+                '🏗️ VENDER MEJORAS (€' + reembolsoOpcion + ')', 'pasar-turno',
+                function() {
+                    cerrarOpcionesCasilla();
+                    venderConstrucciones(position);
+                    finalizarTurnoAutomatico(800);
+                }));
+        }
+        if (controlCompletoOpciones && cellData.hipotecada) {
+            if (player.money >= costeDeshipoteca(cellData)) {
+                botonesContainer.appendChild(crearBotonOpcion(
+                    '🏦 DESHIPOTECAR (€' + costeDeshipoteca(cellData) + ')', 'comprar',
+                    function() {
+                        cerrarOpcionesCasilla();
+                        deshipotecarPropiedad(position);
+                        finalizarTurnoAutomatico(800);
+                    }));
+            }
+        } else if (controlCompletoOpciones && !(cellData.constructions > 0)) {
+            botonesContainer.appendChild(crearBotonOpcion(
+                '🏦 HIPOTECAR (€' + valorHipoteca(cellData) + ')', 'pasar-turno',
+                function() {
+                    cerrarOpcionesCasilla();
+                    hipotecarPropiedad(position);
+                    finalizarTurnoAutomatico(800);
+                }));
+        }
     }
     
     // Botón para continuar sin hacer nada
@@ -2951,7 +4752,8 @@ function mostrarOpcionesCarcel(player) {
     // Configurar información de la cárcel
     titulo.textContent = 'OPCIONES EN RETENCIÓN MUNICIPAL';
     casillaNombre.textContent = 'Debes resolver el trámite municipal';
-    precioInfo.textContent = 'Costo de libertad: €50';
+    precioInfo.textContent = 'Costo de libertad: €50 · Intentos sin dobles: ' +
+        (player.jailTurns || 0) + '/3 (al tercero pagas €50 y te mueves lo tirado)';
     precioInfo.style.display = 'block';
     
     // Limpiar botones anteriores
@@ -2966,6 +4768,34 @@ function mostrarOpcionesCarcel(player) {
         botonesContainer.appendChild(btnPagar);
     }
     
+    // Opción de usar el bono guardado / carta de salir gratis
+    var bono = (cartasEspecialesGuardadas[player.id] || []).filter(function(c) {
+        return !c.usada && c.texto.indexOf('Bono de movilidad') !== -1;
+    })[0];
+    if (bono || player.getOutCards > 0) {
+        var btnBono = crearBotonOpcion('🚌 USAR BONO DE MOVILIDAD', 'comprar', function() {
+            cerrarOpcionesCasilla();
+            if (bono) {
+                cartasEspecialesGuardadas[player.id] =
+                    cartasEspecialesGuardadas[player.id].filter(function(c) {
+                        return c.id !== bono.id;
+                    });
+            } else {
+                player.getOutCards--;
+            }
+            player.inJail = false;
+            player.jailTurns = 0;
+            addLogEntry('🚌 ' + player.name + ' salió de Retención Municipal con el bono');
+            turnPhase = 'roll';
+            document.getElementById('roll-btn').disabled = false;
+            updatePlayerDisplay();
+            if (typeof window.sincronizarAccionLocal === 'function') {
+                window.sincronizarAccionLocal();
+            }
+        });
+        botonesContainer.appendChild(btnBono);
+    }
+
     // Opción de intentar salir tirando dados
     var btnTirar = crearBotonOpcion('🎲 TIRAR DADOS (Intentar dobles)', 'pasar-turno', function() {
         cerrarOpcionesCasilla();
@@ -3009,40 +4839,59 @@ function comprarPropiedadDirecta(position) {
         return;
     }
     
-    if (player.money >= cellData.price) {
-        player.money -= cellData.price;
+    var precioDirecta = precioConDescuento(player, cellData.price || 0);
+    if (player.money >= precioDirecta) {
+        player.money -= precioDirecta;
+        consumirDescuento(player, cellData.price, precioDirecta);
         cellData.owner = player.id;
         player.properties.push(position);
-        
-        addLogEntry('🏠 ' + player.name + ' compró ' + cellData.name + ' por €' + cellData.price);
-        
-        // Actualizar visualización
+
+        addLogEntry('🏠 ' + player.name + ' compró ' + cellData.name + ' por €' + precioDirecta);
+        giveFollowers(player.id, 15, 'Comprar propiedad');
+        checkAchievement(player.id, 'alpha_velocidad');
+        checkAchievement(player.id, 'primer_millonario');
         updateCellDisplay(position);
         updatePlayerDisplay();
-        
-        // Verificar monopolio
         if (cellData.zone) {
             verificarMonopolio(cellData.zone, player.id);
         }
+        checkWinCondition();
     } else {
         addLogEntry('❌ ' + player.name + ' no tiene suficiente dinero para comprar ' + cellData.name);
     }
     finalizarTurnoAutomatico(800);
 }
 
+
 function construirMentoriaDirecta(position) {
     var player = players[currentPlayer - 1];
     var cellData = boardCells[position];
-    var zone = zoneData[cellData.zone];
-    
+    var zone = cellData.zone ? zoneData[cellData.zone] : null;
+    var controlCompleto = !cellData.fractional || getParticipaciones(cellData)[player.id] === 100;
+
+    if (!zone || cellData.owner !== player.id || !controlCompleto || cellData.hipotecada || (cellData.constructions || 0) >= 4) {
+        addLogEntry('❌ No puedes construir aquí (necesitas el 100% si es copropiedad)');
+        finalizarTurnoAutomatico(800);
+        return;
+    }
+    // Respetar el suministro de casas/hoteles también por esta ruta
+    var tipoConstruccion = (cellData.constructions || 0) === 3 ? 'hotel' : 'casa';
+    if (!verificarLimiteConstrucciones(tipoConstruccion)) {
+        addLogEntry('❌ No quedan ' + (tipoConstruccion === 'hotel' ? 'hoteles' : 'casas') + ' disponibles');
+        finalizarTurnoAutomatico(800);
+        return;
+    }
+
     if (player.money >= zone.mentorCost) {
         player.money -= zone.mentorCost;
+        usarConstruccion(tipoConstruccion);
         cellData.constructions++;
-        
         var constructionName = cellData.constructions === 4 ? 'Complejo premium ⭐' : 'Mejora ' + cellData.constructions;
         addLogEntry('🏗️ ' + player.name + ' construyó ' + constructionName + ' en ' + cellData.name + ' por €' + zone.mentorCost);
-        
-        // Actualizar visualización
+        player.totalMentorias = (player.totalMentorias || 0) + 1;
+        recalcularConstruccionesJugador(player.id);
+        giveFollowers(player.id, 20, 'Construir mentoría');
+        checkAchievement(player.id, 'mentor_supremo');
         updateCellDisplay(position);
         updatePlayerDisplay();
         updateAllConstructions();
@@ -3102,14 +4951,24 @@ function pasarTurnoCarcel() {
         document.getElementById('dice-result').textContent = 'Sin dobles - Turno ' + player.jailTurns + '/3 en cárcel';
         
         if (player.jailTurns >= 3) {
-            // Salir automáticamente después de 3 turnos
+            // Tercer intento sin dobles: pagas €50 (parcial + deuda si no
+            // llegas, como cualquier impago) y te mueves lo tirado.
+            // Antes salías gratis y con tirada nueva completa.
             player.inJail = false;
             player.jailTurns = 0;
-            addLogEntry('🌅 ' + player.name + ' salió automáticamente de Retención Municipal después de 3 turnos');
-            
-            // Permitir tirar dados normalmente
-            turnPhase = 'roll';
-            document.getElementById('roll-btn').disabled = false;
+            var pagadoCarcel = Math.min(50, Math.max(0, player.money));
+            player.money -= pagadoCarcel;
+            addLogEntry('🌅 ' + player.name + ' salió de Retención Municipal tras 3 intentos pagando €' + pagadoCarcel);
+            if (pagadoCarcel < 50 && !registrarBancarrota(player, 0)) {
+                crearDeuda(player.id, 0, 50 - pagadoCarcel, 'Retención Municipal');
+            }
+            if (!player.bankrupt) {
+                movePlayer(currentPlayer, dice1 + dice2);
+                turnPhase = 'action';
+                document.getElementById('roll-btn').disabled = true;
+            } else {
+                finalizarTurnoAutomatico(800);
+            }
         } else {
             addLogEntry('⏸️ ' + player.name + ' no sacó dobles y sigue en Retención Municipal (' + player.jailTurns + '/3)');
             nextPlayer();
@@ -3121,6 +4980,15 @@ function pasarTurnoCarcel() {
 
 // SISTEMA DE POPUP PARA IMPUESTOS
 function mostrarPopupImpuesto(player, cellData) {
+    // Prestigio: evadir el próximo impuesto
+    if (player.saltarImpuesto) {
+        player.saltarImpuesto = false;
+        addLogEntry('📈 ' + player.name + ' evadió el impuesto de ' +
+            cellData.name + ' con su prestigio');
+        updatePlayerDisplay();
+        finalizarTurnoAutomatico(800);
+        return;
+    }
     var popup = document.getElementById('popup-opciones-casilla');
     var opcionesVisual = popup.querySelector('.opciones-visual');
     var titulo = document.getElementById('opciones-titulo');
@@ -3192,14 +5060,20 @@ function mostrarPopupImpuesto(player, cellData) {
             });
             botonesContainer.appendChild(btnPagar);
         } else {
-            // No tiene suficiente dinero
-            var btnBancarrota = crearBotonOpcion('💀 NO PUEDO PAGAR (BANCARROTA)', 'impuesto', function() {
+            // Sin dinero: hipotecar/vender mejoras o pago parcial + deuda,
+            // igual que el alquiler (antes era bancarrota directa)
+            var btnHipotecar = crearBotonOpcion('🏦 HIPOTECAR / VENDER MEJORAS', 'impuesto', function() {
                 cerrarOpcionesCasilla();
-                addLogEntry('💔 ' + player.name + ' no puede pagar €' + impuesto + ' y se declara en bancarrota');
-                handleBankruptcy(player);
-                finalizarTurnoAutomatico(800);
+                showPlayerProperties();
+                // Al cerrar propiedades se vuelve a este popup de impuesto
+                impuestoPendienteTrasHipoteca = { player: player, cellData: cellData };
             });
-            botonesContainer.appendChild(btnBancarrota);
+            botonesContainer.appendChild(btnHipotecar);
+            var btnParcial = crearBotonOpcion('💳 PAGAR PARCIAL + DEUDA', 'impuesto', function() {
+                cerrarOpcionesCasilla();
+                pagarImpuestoDirecto(player, impuesto, 'Pagó impuesto de ' + cellData.name);
+            });
+            botonesContainer.appendChild(btnParcial);
         }
     }
     
@@ -3214,11 +5088,16 @@ function pagarImpuestoDirecto(player, cantidad, mensaje) {
     if (player.money >= cantidad) {
         player.money -= cantidad;
         addLogEntry('💸 ' + player.name + ' ' + mensaje);
-        updatePlayerDisplay();
     } else {
-        addLogEntry('💔 ' + player.name + ' no puede pagar €' + cantidad + ' y se declara en bancarrota');
-        handleBankruptcy(player);
+        var pagado = player.money;
+        player.money = 0;
+        addLogEntry('💸 ' + player.name + ' pagó €' + pagado + ' de €' + cantidad +
+            ' de impuesto');
+        if (!registrarBancarrota(player, 0)) {
+            crearDeuda(player.id, 0, cantidad - pagado, 'Impuesto');
+        }
     }
+    updatePlayerDisplay();
     finalizarTurnoAutomatico(800);
 }
 
@@ -3420,90 +5299,100 @@ function mostrarPopupRenta(player, owner, cellData, rent) {
         pagarBtn.style.opacity = '1';
     }
     
+    // Si no llega, puede hipotecar/vender mejoras antes de pagar
+    var hipotecarBtn = document.getElementById('hipotecar-renta-btn');
+    if (hipotecarBtn) {
+        hipotecarBtn.style.display = player.money < rent ? '' : 'none';
+    }
+
     // Mostrar el popup
     document.getElementById('popup-renta').style.display = 'flex';
 }
 
 function pagarRentaDirecta() {
     if (!rentaPendiente) return;
-    
+
     var player = rentaPendiente.player;
     var owner = rentaPendiente.owner;
     var cellData = rentaPendiente.cellData;
     var rent = rentaPendiente.rent;
-    
-    function repartirEntrePropietarios(cantidad) {
-        if (!cellData.fractional) {
-            owner.money += cantidad;
-            return;
-        }
-        var participaciones = getParticipaciones(cellData);
-        Object.keys(participaciones).forEach(function(playerId) {
-            var receptor = players[Number(playerId) - 1];
-            if (receptor) receptor.money += Math.round(cantidad * participaciones[playerId] / 100);
-        });
+
+    // Protección anti-alquiler de prestigio: no se paga este alquiler
+    if (player.proteccionAlquilerTurnos > 0 && rent > 0) {
+        addLogEntry('📈 ' + player.name + ' no pagó el alquiler de ' +
+            cellData.name + ' por su protección de prestigio');
+        document.getElementById('popup-renta').style.display = 'none';
+        rentaPendiente = null;
+        updatePlayerDisplay();
+        finalizarTurnoAutomatico(800);
+        return;
     }
 
-    if (player.money >= rent) {
-        // Realizar el pago completo
-        player.money -= rent;
-        repartirEntrePropietarios(rent);
-        
-        var constructionInfo = cellData.constructions === 4 ? 
-            ' (Complejo premium ⭐)' : 
-            cellData.constructions > 0 ? 
-            ' (' + cellData.constructions + ' mejoras)' : '';
-        
-        addLogEntry('💸 ' + player.name + ' pagó €' + rent + ' a ' + (cellData.fractional ? 'los copropietarios' : owner.name) + constructionInfo);
-    } else {
-        // No puede pagar completo - crear deuda y contar bancarrota
-        var cantidadPagada = player.money;
-        var deudaRestante = rent - cantidadPagada;
-        
-        // Pagar lo que puede
-        if (cantidadPagada > 0) {
-            player.money = 0;
-            repartirEntrePropietarios(cantidadPagada);
-        }
-        
-        // Contar bancarrota
-        if (!contadorBancarrotas[player.id]) {
-            contadorBancarrotas[player.id] = 0;
-        }
-        contadorBancarrotas[player.id]++;
-        
-        var constructionInfo = cellData.constructions === 4 ? 
-            ' (Complejo premium ⭐)' : 
-            cellData.constructions > 0 ? 
-            ' (' + cellData.constructions + ' mejoras)' : '';
-        
-        if (cantidadPagada > 0) {
-            addLogEntry('💸 ' + player.name + ' pagó €' + cantidadPagada + ' a ' + owner.name + constructionInfo);
-        }
-        
-        // Verificar si es la tercera bancarrota
-        if (contadorBancarrotas[player.id] >= 3) {
-            addLogEntry('💀 ' + player.name + ' ha caído en bancarrota 3 veces y queda ELIMINADO del juego');
-            eliminarJugadorPorBancarrotas(player.id);
+    function repartirEntrePropietarios(cantidad) {
+        var receptores = [];
+        if (!cellData.fractional) {
+            owner.money += cantidad;
+            receptores.push(owner.id);
         } else {
-            // Crear deuda por el resto
-            if (cellData.fractional) {
-                Object.keys(getParticipaciones(cellData)).forEach(function(playerId) {
-                    var deudaProporcional = Math.round(deudaRestante * cellData.shareOwners[playerId] / 100);
-                    if (deudaProporcional > 0) {
-                        crearDeuda(player.id, Number(playerId), deudaProporcional, 'Renta de ' + cellData.name);
-                    }
-                });
-                addLogEntry('💳 ' + player.name + ' debe €' + deudaRestante + ' a los copropietarios de ' + cellData.name);
-            } else {
-                crearDeuda(player.id, owner.id, deudaRestante, 'Renta de ' + cellData.name);
-                addLogEntry('💳 ' + player.name + ' debe €' + deudaRestante + ' a ' + owner.name + ' por ' + cellData.name);
-            }
-            addLogEntry('⚠️ ' + player.name + ' - Bancarrota ' + contadorBancarrotas[player.id] + '/3');
+            var reparto = repartirCantidadEntreCopropietarios(
+                cantidad, getParticipaciones(cellData));
+            Object.keys(reparto).forEach(function(playerId) {
+                var receptor = players[Number(playerId) - 1];
+                if (receptor && reparto[playerId] > 0) {
+                    receptor.money += reparto[playerId];
+                    receptores.push(receptor.id);
+                }
+            });
+        }
+        // Cobrar alquiler también sirve para saldar deudas propias
+        receptores.forEach(function(id) { pagarDeudas(id); });
+        if (!cellData.fractional) {
+            giveFollowers(owner.id, 10, 'Cobrar alquiler');
+            checkAchievement(owner.id, 'primer_millonario');
         }
     }
-    
-    // Cerrar popup y limpiar
+
+    var constructionInfo = cellData.constructions === 4
+        ? ' (Complejo premium ⭐)'
+        : cellData.constructions > 0
+            ? ' (' + cellData.constructions + ' mejoras)' : '';
+
+    if (player.money >= rent) {
+        player.money -= rent;
+        repartirEntrePropietarios(rent);
+        addLogEntry('💸 ' + player.name + ' pagó €' + rent + ' a ' +
+            (cellData.fractional ? 'los copropietarios' : owner.name) +
+            constructionInfo);
+    } else {
+        var cantidadPagada = Math.max(0, player.money);
+        var deudaRestante = rent - cantidadPagada;
+        player.money = 0;
+        if (cantidadPagada > 0) {
+            repartirEntrePropietarios(cantidadPagada);
+            addLogEntry('💸 ' + player.name + ' pagó €' + cantidadPagada +
+                ' a ' + owner.name + constructionInfo);
+        }
+        if (!registrarBancarrota(player, owner.id)) {
+            if (cellData.fractional) {
+                var repartoDeuda = repartirCantidadEntreCopropietarios(
+                    deudaRestante, getParticipaciones(cellData));
+                Object.keys(repartoDeuda).forEach(function(playerId) {
+                    if (repartoDeuda[playerId] > 0) {
+                        crearDeuda(player.id, Number(playerId),
+                            repartoDeuda[playerId], 'Renta de ' + cellData.name);
+                    }
+                });
+                addLogEntry('💳 ' + player.name + ' debe €' + deudaRestante +
+                    ' a los copropietarios de ' + cellData.name);
+            } else {
+                crearDeuda(player.id, owner.id, deudaRestante,
+                    'Renta de ' + cellData.name);
+                addLogEntry('💳 ' + player.name + ' debe €' + deudaRestante +
+                    ' a ' + owner.name + ' por ' + cellData.name);
+            }
+        }
+    }
+
     document.getElementById('popup-renta').style.display = 'none';
     rentaPendiente = null;
     updatePlayerDisplay();
@@ -3511,24 +5400,42 @@ function pagarRentaDirecta() {
 }
 
 // SISTEMA DE DEUDAS
-function crearDeuda(deudorId, acreedorId, cantidad, concepto) {
-    if (!deudasPendientes[deudorId]) {
-        deudasPendientes[deudorId] = [];
+
+// Contador único de bancarrotas para todo impago (alquiler, impuesto,
+// cárcel y cartas): a la tercera, eliminación a favor del acreedor.
+// Devuelve true si el jugador quedó eliminado (no crear más deuda).
+function registrarBancarrota(player, acreedorId) {
+    if (!contadorBancarrotas[player.id]) contadorBancarrotas[player.id] = 0;
+    contadorBancarrotas[player.id]++;
+    addLogEntry('⚠️ ' + player.name + ' - Bancarrota ' +
+        contadorBancarrotas[player.id] + '/3');
+    if (contadorBancarrotas[player.id] >= 3) {
+        eliminarJugadorPorBancarrotas(player.id, acreedorId || 0);
+        return true;
     }
-    
+    checkAchievement(player.id, 'superviviente');
+    return false;
+}
+
+function crearDeuda(deudorId, acreedorId, cantidad, concepto) {
+    if (cantidad <= 0) return;
+    if (!deudasPendientes[deudorId]) deudasPendientes[deudorId] = [];
     deudasPendientes[deudorId].push({
-        acreedor: acreedorId,
+        acreedor: acreedorId || 0,
         cantidad: cantidad,
         concepto: concepto
     });
-    
-    addLogEntry('📋 Deuda registrada: ' + players[deudorId-1].name + ' debe €' + cantidad + ' a ' + players[acreedorId-1].name);
+    var nombreAcreedor = acreedorId && players[acreedorId - 1]
+        ? players[acreedorId - 1].name : 'la banca';
+    addLogEntry('📋 Deuda registrada: ' + players[deudorId-1].name +
+        ' debe €' + cantidad + ' a ' + nombreAcreedor);
 }
 
-function pagarDeudas(jugadorId) {
+function pagarDeudas(jugadorId, profundidad) {
     if (!deudasPendientes[jugadorId] || deudasPendientes[jugadorId].length === 0) {
         return;
     }
+    profundidad = profundidad || 0;
     
     var player = players[jugadorId - 1];
     var deudasPagadas = [];
@@ -3536,22 +5443,21 @@ function pagarDeudas(jugadorId) {
     
     for (var i = 0; i < deudasPendientes[jugadorId].length; i++) {
         var deuda = deudasPendientes[jugadorId][i];
-        var acreedor = players[deuda.acreedor - 1];
-        
+        var acreedor = deuda.acreedor ? players[deuda.acreedor - 1] : null;
+        var nombreAcreedor = acreedor ? acreedor.name : 'la banca';
+
         if (player.money >= deuda.cantidad) {
-            // Puede pagar esta deuda completa
             player.money -= deuda.cantidad;
-            acreedor.money += deuda.cantidad;
+            if (acreedor) acreedor.money += deuda.cantidad;
             deudasPagadas.push(deuda);
-            addLogEntry('💰 ' + player.name + ' pagó €' + deuda.cantidad + ' a ' + acreedor.name + ' (' + deuda.concepto + ')');
+            addLogEntry('💰 ' + player.name + ' pagó €' + deuda.cantidad + ' a ' + nombreAcreedor + ' (' + deuda.concepto + ')');
         } else if (player.money > 0) {
-            // Pago parcial
             var pagoParcial = player.money;
             player.money = 0;
-            acreedor.money += pagoParcial;
+            if (acreedor) acreedor.money += pagoParcial;
             deuda.cantidad -= pagoParcial;
             deudasRestantes.push(deuda);
-            addLogEntry('💸 ' + player.name + ' pagó €' + pagoParcial + ' a ' + acreedor.name + ' (quedan €' + deuda.cantidad + ')');
+            addLogEntry('💸 ' + player.name + ' pagó €' + pagoParcial + ' a ' + nombreAcreedor + ' (quedan €' + deuda.cantidad + ')');
         } else {
             // No puede pagar nada
             deudasRestantes.push(deuda);
@@ -3563,83 +5469,116 @@ function pagarDeudas(jugadorId) {
         deudasPendientes[jugadorId] = deudasRestantes;
     } else {
         delete deudasPendientes[jugadorId];
-                 addLogEntry('✅ ' + player.name + ' ha pagado todas sus deudas');
-     }
- }
+        addLogEntry('✅ ' + player.name + ' ha pagado todas sus deudas');
+    }
+    // Quien cobra una deuda puede saldar a su vez las suyas
+    if (profundidad < 4) {
+        var acreedoresCobrados = {};
+        deudasPagadas.forEach(function(d) {
+            if (d.acreedor) acreedoresCobrados[d.acreedor] = true;
+        });
+        Object.keys(acreedoresCobrados).forEach(function(id) {
+            pagarDeudas(Number(id), profundidad + 1);
+        });
+    }
+}
  
- function eliminarJugadorPorBancarrotas(jugadorId) {
-     var player = players[jugadorId - 1];
-     
-     // Marcar como eliminado (bancarrota definitiva)
-     player.bankrupt = true;
-     player.money = 0;
-     
-     // Limpiar deudas del jugador eliminado
-     delete deudasPendientes[jugadorId];
-     
-     // Obtener jugadores activos para repartir propiedades
-     var jugadoresActivos = [];
-     for (var i = 0; i < players.length; i++) {
-         if (!players[i].bankrupt && players[i].id !== jugadorId) {
-             jugadoresActivos.push(players[i]);
-         }
-     }
-     
-     if (jugadoresActivos.length === 0) {
-         addLogEntry('🏁 ¡Juego terminado! No quedan jugadores activos');
-         return;
-     }
-     
-     // Repartir propiedades equitativamente
-     if (player.properties.length > 0) {
-         addLogEntry('🏠 Repartiendo ' + player.properties.length + ' propiedades de ' + player.name + ' entre ' + jugadoresActivos.length + ' jugadores');
-         
-         for (var i = 0; i < player.properties.length; i++) {
-             var propiedadIndex = player.properties[i];
-             var cellData = boardCells[propiedadIndex];
-             
-             // Asignar propiedad al siguiente jugador activo (rotativo)
-             var nuevoOwner = jugadoresActivos[i % jugadoresActivos.length];
-             
-             // Transferir propiedad
-             cellData.owner = nuevoOwner.id;
-             nuevoOwner.properties.push(propiedadIndex);
-             
-             // Actualizar visualización
-             var cell = document.querySelector('[data-index="' + propiedadIndex + '"]');
-             if (cell) {
-                 // Remover clase del jugador anterior
-                 cell.classList.remove('owner-' + jugadorId);
-                 // Añadir clase del nuevo jugador
-                 cell.classList.add('owner-' + nuevoOwner.id);
-             }
-             
-             addLogEntry('🏠 ' + cellData.name + ' transferida a ' + nuevoOwner.name);
-         }
-     }
-     
-     // Limpiar propiedades del jugador eliminado
-     player.properties = [];
-     player.constructions = 0;
-     
-     // Remover ficha del tablero
-     var playerPieces = document.querySelectorAll('.player' + jugadorId);
-     for (var i = 0; i < playerPieces.length; i++) {
-         playerPieces[i].remove();
-     }
-     
-         addLogEntry('💀 ' + player.name + ' ha sido ELIMINADO del juego por 3 bancarrotas');
-    
-    // Verificar condición de victoria
+function eliminarJugadorPorBancarrotas(jugadorId, acreedorId) {
+    var player = players[jugadorId - 1];
+    if (!player || player.bankrupt) return;
+    var acreedor = acreedorId && acreedorId !== jugadorId
+        ? players[acreedorId - 1] : null;
+    if (acreedor && acreedor.bankrupt) acreedor = null;
+
+    player.bankrupt = true;
+    if (acreedor && player.money > 0) acreedor.money += player.money;
+    player.money = 0;
+    player.inJail = false;
+    debeSeguitTirando = false;
+    doblesConsecutivos = 0;
+
+    // Propiedades: al acreedor si es un jugador (con mejoras e hipoteca
+    // tal cual); si es la banca vuelven libres, sin mejoras (suministro
+    // liberado) y sin hipoteca. Antes se repartían entre todos.
+    var propiedades = (player.properties || []).slice();
+    propiedades.forEach(function(pos) {
+        var cellData = boardCells[pos];
+        if (!cellData) return;
+        if (acreedor) {
+            transferirPropiedadDirecta(jugadorId, acreedor.id, pos,
+                { voluntario: true });
+        } else if (cellData.fractional) {
+            delete getParticipaciones(cellData)[jugadorId];
+            recalcularOwnerFraccionada(cellData);
+            if (!cellData.owner) {
+                cellData.constructions = 0;
+                cellData.hipotecada = false;
+            }
+            updateCellDisplay(pos);
+        } else {
+            if (cellData.constructions === 4) liberarConstruccion('hotel', 1);
+            else if (cellData.constructions > 0) {
+                liberarConstruccion('casa', cellData.constructions);
+            }
+            cellData.owner = null;
+            cellData.constructions = 0;
+            cellData.hipotecada = false;
+            updateCellDisplay(pos);
+        }
+    });
+    player.properties = [];
+    player.constructions = 0;
+    if (acreedor) recalcularConstruccionesJugador(acreedor.id);
+
+    // Cartas guardadas: al acreedor o se pierden
+    var cartas = cartasEspecialesGuardadas[jugadorId] || [];
+    if (acreedor && cartas.length) {
+        if (!cartasEspecialesGuardadas[acreedor.id]) {
+            cartasEspecialesGuardadas[acreedor.id] = [];
+        }
+        cartasEspecialesGuardadas[acreedor.id] =
+            cartasEspecialesGuardadas[acreedor.id].concat(cartas);
+    }
+    cartasEspecialesGuardadas[jugadorId] = [];
+
+    // Deudas: las suyas se cancelan; las que le debían pasan al acreedor
+    delete deudasPendientes[jugadorId];
+    Object.keys(deudasPendientes).forEach(function(deudorId) {
+        deudasPendientes[deudorId] = deudasPendientes[deudorId].filter(function(d) {
+            if (d.acreedor !== jugadorId) return true;
+            if (acreedor) { d.acreedor = acreedor.id; return true; }
+            return false;
+        });
+        if (!deudasPendientes[deudorId].length) delete deudasPendientes[deudorId];
+    });
+    delete proteccionesActivas[jugadorId];
+
+    // Control de turnos y oferta pendiente que le afecten se cancelan
+    if (controlTurnos && controlTurnos.turnosRestantes > 0 &&
+            (controlTurnos.objetivoId === jugadorId ||
+             controlTurnos.controladorId === jugadorId)) {
+        controlTurnos.turnosRestantes = 0;
+        controlTurnos.version = (controlTurnos.version || 1) + 1;
+    }
+    if (intercambioPendiente() &&
+            (ofertaIntercambio.de === jugadorId ||
+             ofertaIntercambio.para === jugadorId)) {
+        ofertaIntercambio.estado = 'cancelada';
+        ofertaIntercambio.motivo = 'Un jugador fue eliminado';
+        ofertaIntercambio.version = (ofertaIntercambio.version || 1) + 1;
+        intercambioActivo = false;
+        actualizarPopupIntercambioDesdeSync();
+    }
+
+    recalcularMonopolios();
+    var piezas = document.querySelectorAll('.player-piece.player' + jugadorId);
+    for (var i = 0; i < piezas.length; i++) piezas[i].remove();
+    addLogEntry('💀 ' + player.name + ' ha sido ELIMINADO del juego por 3 bancarrotas' +
+        (acreedor ? '; sus bienes pasan a ' + acreedor.name : '; sus bienes vuelven a la banca'));
+    updatePlayerDisplay();
+    updatePlayerPieces();
     checkWinCondition();
 }
-
-
-
-
-
-
-
 
 
 // ===== SISTEMA DE ESTACIONES DIGITALES =====
@@ -3649,21 +5588,25 @@ function handleDigitalStation(player, cellData, position) {
         // Estación disponible para comprar
         mostrarOpcionesEstacionDigital(player, cellData, position);
     } else if (cellData.owner === player.id) {
-        // Es tu propia estación
         addLogEntry('📱 ' + player.name + ' está en su propia estación digital');
-        finalizarTurnoAutomatico(800);
-    } else {
-        // Pagar alquiler a otro jugador
-        var owner = players[cellData.owner - 1];
-        var rent = calculateDigitalStationRent(cellData.owner);
-        
-        if (player.money >= rent) {
-            mostrarPopupRentaEstacion(player, owner, cellData, rent);
+        if (cellData.hipotecada && player.money >= costeDeshipoteca(cellData)) {
+            mostrarOpcionesEstacionPropia(player, cellData, position);
         } else {
-            crearDeuda(player.id, cellData.owner, rent, 'Alquiler de ' + cellData.name);
-            addLogEntry('💸 ' + player.name + ' debe €' + rent + ' a ' + owner.name + ' por ' + cellData.name);
             finalizarTurnoAutomatico(800);
         }
+    } else if (cellData.hipotecada) {
+        addLogEntry('🏦 ' + cellData.name + ' está hipotecada: sin alquiler');
+        finalizarTurnoAutomatico(800);
+    } else {
+        var owner = players[cellData.owner - 1];
+        if (owner && owner.sinCobrarAlquilerTurnos > 0) {
+            addLogEntry('🚫 ' + owner.name + ' no puede cobrar alquileres ahora');
+            finalizarTurnoAutomatico(800);
+            return;
+        }
+        var rent = calculateDigitalStationRent(cellData.owner);
+        
+        mostrarPopupRentaEstacion(player, owner, cellData, rent);
     }
 }
 
@@ -3679,6 +5622,31 @@ function calculateDigitalStationRent(ownerId) {
     
     // Alquiler escalado: 1=€25, 2=€50, 3=€100, 4=€200
     return digitalStationData.baseRent[stationsOwned - 1] || 25;
+}
+
+function mostrarOpcionesEstacionPropia(player, cellData, position) {
+    var popup = document.getElementById('popup-opciones-casilla');
+    document.getElementById('opciones-titulo').textContent = 'ESTACIÓN HIPOTECADA';
+    document.getElementById('opciones-casilla-nombre').textContent = cellData.name;
+    var precioInfo = document.getElementById('opciones-precio-info');
+    precioInfo.textContent = 'Deshipotecar cuesta €' + costeDeshipoteca(cellData);
+    precioInfo.style.display = 'block';
+    var botonesContainer = document.getElementById('opciones-botones');
+    botonesContainer.innerHTML = '';
+    botonesContainer.appendChild(crearBotonOpcion(
+        '🏦 DESHIPOTECAR (€' + costeDeshipoteca(cellData) + ')', 'comprar',
+        function() {
+            cerrarOpcionesCasilla();
+            deshipotecarPropiedad(position);
+            finalizarTurnoAutomatico(800);
+        }));
+    botonesContainer.appendChild(crearBotonOpcion('⏭️ CONTINUAR', 'pasar-turno',
+        function() {
+            cerrarOpcionesCasilla();
+            finalizarTurnoAutomatico(400);
+        }));
+    popup.style.display = 'flex';
+    document.getElementById('roll-btn').disabled = true;
 }
 
 function mostrarOpcionesEstacionDigital(player, cellData, position) {
@@ -3730,11 +5698,13 @@ function comprarEstacionDigital(position) {
     if (!Array.isArray(player.properties)) player.properties = [];
     var cellData = boardCells[position];
     
-    if (player.money >= cellData.price) {
-        player.money -= cellData.price;
+    var precioEstacion = precioConDescuento(player, cellData.price || 0);
+    if (player.money >= precioEstacion) {
+        player.money -= precioEstacion;
+        consumirDescuento(player, cellData.price, precioEstacion);
         cellData.owner = player.id;
         player.properties.push(position);
-        
+
         // Contar estaciones digitales totales del jugador
         var stationsOwned = 0;
         for (var i = 0; i < boardCells.length; i++) {
@@ -3745,7 +5715,7 @@ function comprarEstacionDigital(position) {
         
         var rentInfo = digitalStationData.baseRent[stationsOwned - 1];
         
-        addLogEntry('📱 ' + player.name + ' compró ' + cellData.name + ' por €' + cellData.price);
+        addLogEntry('📱 ' + player.name + ' compró ' + cellData.name + ' por €' + precioEstacion);
         addLogEntry('📊 Ahora tiene ' + stationsOwned + ' estación(es) digital(es) - Alquiler: €' + rentInfo);
         
         if (stationsOwned === 4) {
@@ -3768,33 +5738,26 @@ function comprarEstacionDigital(position) {
     finalizarTurnoAutomatico(800);
 }
 
+
 function mostrarPopupRentaEstacion(player, owner, cellData, rent) {
-    var popup = document.getElementById('popup-renta');
-    var propietarioElement = document.getElementById('renta-propietario');
-    var propiedadElement = document.getElementById('renta-propiedad');
-    var cantidadElement = document.getElementById('renta-cantidad');
-    var infoElement = document.getElementById('renta-info');
-    
-    // Contar estaciones del propietario para mostrar info
+    // Reutiliza el popup de renta normal (IDs existentes y pago/deuda
+    // consistentes). Antes buscaba renta-propiedad/renta-info, que no
+    // existen, y rompía con TypeError bloqueando el turno.
     var stationsOwned = 0;
     for (var i = 0; i < boardCells.length; i++) {
         if (boardCells[i].type === 'digital-station' && boardCells[i].owner === owner.id) {
             stationsOwned++;
         }
     }
-    
-    propietarioElement.textContent = owner.name;
-    propiedadElement.textContent = cellData.name;
-    cantidadElement.textContent = '€' + rent;
-    infoElement.textContent = 'Propietario tiene ' + stationsOwned + ' estación(es) digital(es)';
-    
-    // Configurar botón de pago
+    mostrarPopupRenta(player, owner, cellData, rent);
+    var infoElement = document.getElementById('renta-construcciones-info');
+    if (infoElement) {
+        infoElement.textContent = 'Propietario tiene ' + stationsOwned + ' estación(es)';
+    }
+    // mostrarPopupRenta no toca onclick; aseguramos el handler normal
+    // por si una versión anterior lo hubiera sustituido
     var btnPagar = document.getElementById('pagar-renta-btn');
-    btnPagar.onclick = function() {
-        pagarRentaEstacionDirecta(player.id, owner.id, rent, cellData.name);
-    };
-    
-    popup.style.display = 'flex';
+    if (btnPagar) btnPagar.onclick = function() { pagarRentaDirecta(); };
     document.getElementById('roll-btn').disabled = true;
 }
 
@@ -3822,8 +5785,8 @@ function inicializarSistemasLlados() {
     for (var i = 0; i < players.length; i++) {
         var playerId = players[i].id;
         playerFollowers[playerId] = players[i].followers;
-        playerAchievements[playerId] = [];
-        proteccionesEspeciales[playerId] = {};
+        if (!playerAchievements[playerId]) playerAchievements[playerId] = [];
+        if (!proteccionesEspeciales[playerId]) proteccionesEspeciales[playerId] = {};
         
         // Inicializar progreso de logros
         achievementsSystem.playerProgress[playerId] = {
@@ -3836,11 +5799,8 @@ function inicializarSistemasLlados() {
         };
     }
     
-    // Resetear logros globales
-    for (var j = 0; j < achievementsSystem.achievements.length; j++) {
-        achievementsSystem.achievements[j].completed = false;
-        achievementsSystem.achievements[j].playerId = null;
-    }
+    // No resetear logros: al reconectar/recargar se restaura el estado
+    // sincronizado y resetearlos aquí los borraba en este cliente
     
     addLogEntry('🎯 Sistemas Arroyo-Poli activados: rangos, prestigio y logros');
     console.log('✅ Sistemas Arroyo-Poli inicializados correctamente');
@@ -3848,36 +5808,26 @@ function inicializarSistemasLlados() {
 
 // Sistema de Rangos
 function calcularRango(playerId) {
+    // Rango derivado de las propiedades: sin bonificaciones al calcularlo,
+    // porque se calcula al pintar en todos los clientes y un bonus ahí
+    // desincronizaría el prestigio entre clientes
     var player = players[playerId - 1];
     if (!player) return 0;
     if (!Array.isArray(player.properties)) player.properties = [];
     var propiedades = player.properties.length;
-    
-    for (var i = 0; i < rankSystem.ranks.length; i++) {
-        var rank = rankSystem.ranks[i];
-        if (propiedades >= rank.min && propiedades <= rank.max) {
-            if (player.rank !== i) {
-                var oldRank = player.rank;
-                player.rank = i;
-                
-                if (i > oldRank) {
-                    // Subió de rango
-                    playSound('good', 'rankUp');
-                    addLogEntry('🎉 ' + player.name + ' subió a: ' + rank.icon + ' ' + rank.name);
-                    // Bonificación por subir de rango
-                    giveFollowers(playerId, 50, 'Subir de rango');
-                }
-            }
+    for (var i = rankSystem.ranks.length - 1; i >= 0; i--) {
+        if (propiedades >= rankSystem.ranks[i].min) {
+            player.rank = i;
             return i;
         }
     }
+    player.rank = 0;
     return 0;
 }
 
 function getRankInfo(playerId) {
-    var player = players[playerId - 1];
-    var rankIndex = player.rank || 0;
-    return rankSystem.ranks[rankIndex];
+    var rankIndex = calcularRango(playerId);
+    return rankSystem.ranks[rankIndex] || rankSystem.ranks[0];
 }
 
 // Sistema de Seguidores
@@ -3908,7 +5858,9 @@ function spendFollowers(playerId, cantidad, concepto) {
 }
 
 function mostrarMenuSeguidores(playerId) {
+    if (!playerId) playerId = idJugadorLocal() || currentPlayer;
     var player = players[playerId - 1];
+    if (!player) return;
     var opciones = [];
     
     // Descuento en propiedades
@@ -3982,7 +5934,8 @@ function checkAchievement(playerId, achievementId, currentValue) {
             shouldComplete = digitalStations >= 4;
             break;
         case 'superviviente':
-            shouldComplete = (contadorBancarrotas[playerId] || 0) >= 3 && !player.bankrupt;
+            // Sobrevivir a 2 bancarrotas (la 3ª elimina: antes imposible)
+            shouldComplete = (contadorBancarrotas[playerId] || 0) >= 2 && !player.bankrupt;
             break;
         case 'mentor_supremo':
             shouldComplete = player.totalMentorias >= 10;
@@ -4005,7 +5958,10 @@ function completeAchievement(playerId, achievement) {
     achievement.playerId = playerId;
     
     var player = players[playerId - 1];
-    playerAchievements[playerId].push(achievement.id);
+    if (!playerAchievements[playerId]) playerAchievements[playerId] = [];
+    if (playerAchievements[playerId].indexOf(achievement.id) === -1) {
+        playerAchievements[playerId].push(achievement.id);
+    }
     
     playSound('good', 'achievement');
     addLogEntry('🏆 ¡' + player.name + ' logró: ' + achievement.icon + ' ' + achievement.name + '!');
@@ -4020,8 +5976,12 @@ function completeAchievement(playerId, achievement) {
             giveFollowers(playerId, achievement.reward.amount, 'Logro completado');
             break;
         case 'protection':
-            proteccionesEspeciales[playerId].negativeCards = achievement.reward.turns;
-            addLogEntry('🛡️ Protección contra cartas negativas por ' + achievement.reward.turns + ' turnos');
+            if (!proteccionesActivas[playerId]) {
+                proteccionesActivas[playerId] = { tipo: 'negativas', cantidad: 0 };
+            }
+            proteccionesActivas[playerId].cantidad += achievement.reward.turns;
+            addLogEntry('🛡️ Protección contra ' + achievement.reward.turns +
+                ' cartas negativas');
             break;
     }
     
@@ -4040,7 +6000,8 @@ function completeAchievement(playerId, achievement) {
 function playSound(category, soundType) {
     if (!soundSystem.enabled) return;
     
-    var sound = soundSystem.sounds[category][soundType];
+    var categoria = soundSystem.sounds[category];
+    var sound = categoria ? categoria[soundType] : null;
     if (sound && sound.src) {
         try {
             sound.currentTime = 0; // Reiniciar sonido
@@ -4093,9 +6054,9 @@ function mostrarPopupSeguidores(opciones, playerId) {
         }
         
         opcionElement.innerHTML = 
-            '<div class="seguidor-opcion-nombre">' + opcion.nombre + '</div>' +
+            '<div class="seguidor-opcion-nombre">' + escapeHtml(opcion.nombre) + '</div>' +
             '<div class="seguidor-opcion-precio">💎 ' + opcion.precio + ' puntos de prestigio</div>' +
-            '<div class="seguidor-opcion-descripcion">' + opcion.descripcion + '</div>';
+            '<div class="seguidor-opcion-descripcion">' + escapeHtml(opcion.descripcion) + '</div>';
         
         if (player.followers >= opcion.precio) {
             opcionElement.onclick = function(optionId) {
@@ -4117,50 +6078,66 @@ function cerrarPopupSeguidores() {
 
 function usarSeguidores(playerId, opcionId) {
     var player = players[playerId - 1];
+    if (!player) return;
+    // Gastar prestigio solo en el turno de ese jugador y desde el
+    // cliente que actúa por él; los efectos viven en el objeto jugador
+    // para que viajen sincronizados con el resto del estado
+    if (playerId !== currentPlayer || !esActorLocalDe(playerId) ||
+            accionBloqueadaPorIntercambio()) {
+        alert('📈 Solo puedes gastar prestigio en tu turno.');
+        cerrarPopupSeguidores();
+        return;
+    }
     var costo = 0;
     var mensaje = '';
-    
+
     switch(opcionId) {
         case 'property_discount':
             costo = followersSystem.spendOptions.propertyDiscount.cost;
-            if (spendFollowers(playerId, costo, 'Descuento en propiedades')) {
-                // Aplicar descuento temporal
-                player.tempPropertyDiscount = 0.1;
+            if (player.descuentoPropiedad) {
+                mensaje = 'Ya tienes un descuento del 10% sin usar.';
+            } else if (spendFollowers(playerId, costo, 'Descuento en propiedades')) {
+                player.descuentoPropiedad = 0.1;
                 mensaje = '¡Próxima compra con 10% de descuento!';
             }
             break;
-            
+
         case 'rent_protection':
             costo = followersSystem.spendOptions.rentProtection.cost;
             if (spendFollowers(playerId, costo, 'Protección anti-alquiler')) {
-                proteccionesEspeciales[playerId].rent = 3;
-                mensaje = '¡Protegido contra alquileres por 3 turnos!';
+                player.proteccionAlquilerTurnos =
+                    (player.proteccionAlquilerTurnos || 0) +
+                    followersSystem.spendOptions.rentProtection.turns;
+                mensaje = '¡No pagas alquileres durante ' +
+                    player.proteccionAlquilerTurnos + ' turno(s) tuyos!';
             }
             break;
-            
+
         case 'extra_roll':
             costo = followersSystem.spendOptions.extraRoll.cost;
             if (spendFollowers(playerId, costo, 'Tirada extra')) {
-                player.extraRoll = true;
-                mensaje = '¡Puedes tirar dados una vez más este turno!';
+                player.tiradasExtra = (player.tiradasExtra || 0) + 1;
+                mensaje = '¡Tirarás otra vez al terminar esta acción!';
             }
             break;
-            
+
         case 'skip_tax':
             costo = followersSystem.spendOptions.skipTax.cost;
-            if (spendFollowers(playerId, costo, 'Evadir impuesto')) {
-                player.skipNextTax = true;
+            if (player.saltarImpuesto) {
+                mensaje = 'Ya tienes un impuesto evadido sin usar.';
+            } else if (spendFollowers(playerId, costo, 'Evadir impuesto')) {
+                player.saltarImpuesto = true;
                 mensaje = '¡No pagarás el próximo impuesto!';
             }
             break;
     }
-    
+
     if (mensaje) {
         addLogEntry('✨ ' + player.name + ': ' + mensaje);
         alert('✨ ' + mensaje);
     }
-    
     cerrarPopupSeguidores();
+    updatePlayerDisplay();
 }
 
 // Funciones del popup de logros
@@ -4193,15 +6170,15 @@ function mostrarLogros() {
         }
         
         var completadoPor = logro.completed ? 
-            '<div class="logro-completado">✅ Completado por: ' + players[logro.playerId - 1].name + '</div>' : 
+            '<div class="logro-completado">✅ Completado por: ' + escapeHtml(players[logro.playerId - 1].name) + '</div>' : 
             '<div class="logro-progreso">⏳ Pendiente</div>';
         
         logroElement.innerHTML = 
             '<div class="logro-header">' +
-                '<div class="logro-icon">' + logro.icon + '</div>' +
+                '<div class="logro-icon">' + escapeHtml(logro.icon) + '</div>' +
                 '<div class="logro-info">' +
-                    '<div class="logro-nombre">' + logro.name + '</div>' +
-                    '<div class="logro-descripcion">' + logro.description + '</div>' +
+                    '<div class="logro-nombre">' + escapeHtml(logro.name) + '</div>' +
+                    '<div class="logro-descripcion">' + escapeHtml(logro.description) + '</div>' +
                 '</div>' +
             '</div>' +
             '<div class="logro-recompensa">Recompensa: ' + recompensaText + '</div>' +
@@ -4237,7 +6214,16 @@ function updatePlayerDisplayWithRankAndFollowers() {
 // Escuchar eventos de teclado
 document.addEventListener('keydown', function(event) {
     if (gameState !== 'playing') return;
-    
+
+    // Con un popup abierto, Enter/Espacio no deben saltar el turno por detrás
+    var popupAbierto = ['popup-carta', 'popup-renta', 'popup-subasta',
+        'popup-opciones-casilla', 'popup-seleccion', 'popup-intercambio']
+        .some(function(id) {
+            var el = document.getElementById(id);
+            return el && el.style.display && el.style.display !== 'none';
+        });
+    if (popupAbierto && (event.code === 'Enter' || event.code === 'Space')) return;
+
     switch(event.code) {
         case 'Space':
             event.preventDefault();

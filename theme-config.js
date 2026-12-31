@@ -84,7 +84,7 @@ window.GAME_THEME = {
         {
             id: "superviviente",
             name: "A Prueba de Levante",
-            description: "Sobrevivir 3 bancarrotas",
+            description: "Sobrevivir a 2 bancarrotas",
             icon: "💪",
             reward: { type: "protection", turns: 5 },
             completed: false,

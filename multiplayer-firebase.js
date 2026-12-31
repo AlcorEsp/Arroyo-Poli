@@ -20,7 +20,100 @@ let navigationGuardListenersBound = false;
 let intentionalRoomExit = false;
 let presenceHeartbeatTimer = null;
 
+// Escapa texto de usuario antes de interpolarlo en innerHTML (anti-XSS)
+function escapeHtmlMp(valor) {
+    return String(valor === null || valor === undefined ? '' : valor)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+// Id numérico (1-4) de mi jugador en la partida, o null fuera de partida.
+// Lo usa el motor para saber qué puedo tocar en este cliente.
+window.miIdJugadorEnPartidaMP = function() {
+    if (!currentPlayerId || !window.players || !Array.isArray(window.players)) {
+        return null;
+    }
+    const mio = window.players.find(p => p && p.firebaseId === currentPlayerId);
+    return mio ? mio.id : null;
+};
+
+// ¿Actúo yo en el turno en curso? Normalmente si es mi jugador; si hay
+// control de turnos (carta), actúa el controlador y no el objetivo.
+function calcularEsMiTurno() {
+    if (!window.players || !window.currentPlayer) return false;
+    const enTurno = window.players[window.currentPlayer - 1];
+    if (!enTurno) return false;
+    const control = window.controlTurnos;
+    if (control && control.objetivoId === window.currentPlayer &&
+            control.turnosRestantes > 0) {
+        const controlador = window.players[control.controladorId - 1];
+        return Boolean(controlador && controlador.firebaseId === currentPlayerId);
+    }
+    return enTurno.firebaseId === currentPlayerId;
+}
+
+// FirebaseId de quien debe actuar en el turno en curso (para rescate
+// por desconexión: si el objetivo está caído pero el controlador no,
+// el turno puede seguir; si cae el controlador, se salta)
+function actorFirebaseIdDelTurno(gameData) {
+    const datos = gameData || window.latestFirebaseGameData;
+    if (!datos || !Array.isArray(datos.players)) return null;
+    const enTurno = datos.players[(datos.currentPlayer || 1) - 1];
+    if (!enTurno) return null;
+    const control = datos.estadoExtra && datos.estadoExtra.controlTurnos;
+    if (control && control.objetivoId === datos.currentPlayer &&
+            control.turnosRestantes > 0) {
+        const controlador = datos.players[control.controladorId - 1];
+        if (controlador) return controlador.firebaseId;
+    }
+    return enTurno.firebaseId;
+}
+
+let canalSesion = null;
+const idPestana = Math.random().toString(36).slice(2);
+// Instancia de este cliente para reconocer el eco de mis propias
+// acciones sincronizadas y no reaplicarlo sobre mi estado local
+const instanciaCliente = 'inst-' + Math.random().toString(36).slice(2) +
+    Date.now().toString(36);
+function responderPingsSesion() {
+    try {
+        if (!window.BroadcastChannel || canalSesion) return;
+        canalSesion = new BroadcastChannel('arroyo-poli-sesion');
+        canalSesion.onmessage = (ev) => {
+            const d = ev.data || {};
+            if (d.tipo === 'ping-sesion' && d.roomCode === currentRoomCode &&
+                d.playerId === currentPlayerId && d.origen !== idPestana) {
+                canalSesion.postMessage({ tipo: 'pong-sesion', origen: d.origen });
+            }
+        };
+    } catch (e) { /* sin BroadcastChannel */ }
+}
+function otraPestanaConMiSesion(sesion) {
+    return new Promise(resolve => {
+        try {
+            if (!window.BroadcastChannel) { resolve(false); return; }
+            const canal = new BroadcastChannel('arroyo-poli-sesion');
+            let resuelto = false;
+            canal.onmessage = (ev) => {
+                const d = ev.data || {};
+                if (d.tipo === 'pong-sesion' && d.origen === idPestana && !resuelto) {
+                    resuelto = true; canal.close(); resolve(true);
+                }
+            };
+            canal.postMessage({ tipo: 'ping-sesion', roomCode: sesion.roomCode,
+                playerId: sesion.playerId, origen: idPestana });
+            setTimeout(() => {
+                if (!resuelto) { resuelto = true; canal.close(); resolve(false); }
+            }, 350);
+        } catch (e) { resolve(false); }
+    });
+}
+
 function saveMultiplayerSession() {
+    responderPingsSesion();
     if (!currentRoomCode || !currentPlayerId || !currentPlayerName) return;
 
     sessionStorage.setItem(multiplayerSessionKey, JSON.stringify({
@@ -41,10 +134,22 @@ function hasActiveMultiplayerSession() {
     return Boolean(currentRoomCode && currentPlayerId && roomRef);
 }
 
+
 function isPlayerConnected(player, playerId) {
     if (!player) return false;
     if (playerId && playerId === currentPlayerId && hasActiveMultiplayerSession()) return true;
-    return player.connected !== false;
+    if (player.connected === false || player.left) return false;
+    // Heartbeat cada 10 s: sin señal en 90 s se considera desconectado
+    if (typeof player.lastSeen === 'number') {
+        return Date.now() - player.lastSeen <= 90000;
+    }
+    // Sin lastSeen solo cuenta si marcó connected=true (salas antiguas)
+    return player.connected === true;
+}
+
+function contarJugadoresConectados(playersMap) {
+    return Object.keys(playersMap || {}).filter(id =>
+        isPlayerConnected(playersMap[id], id)).length;
 }
 
 function markPlayerPresence() {
@@ -96,7 +201,6 @@ function shouldBlockNavigation() {
 function trapBrowserHistory() {
     try {
         history.pushState({ arroyoPoliGuard: Date.now() }, '', window.location.href);
-        history.pushState({ arroyoPoliGuard: Date.now() }, '', window.location.href);
     } catch (error) {
         console.warn('No se pudo bloquear el historial:', error);
     }
@@ -131,18 +235,8 @@ function bindNavigationGuardListeners() {
         if (event.persisted) trapBrowserHistory();
     });
 
-    document.addEventListener('keydown', (event) => {
-        if (!shouldBlockNavigation() || !isReloadShortcut(event)) return;
-        event.preventDefault();
-        event.stopPropagation();
-        showNavigationBlockedNotice();
-    }, true);
-
-    document.addEventListener('keyup', (event) => {
-        if (!shouldBlockNavigation() || event.key !== 'F5') return;
-        event.preventDefault();
-        event.stopPropagation();
-    }, true);
+    // No bloquear F5/Ctrl+R con teclado: recargar restaura la sesión y
+    // beforeunload ya avisa; bloquearlo solo frustra
 }
 
 function activateNavigationGuard() {
@@ -169,6 +263,19 @@ async function restoreMultiplayerSession() {
     if (!savedSession || !savedSession.roomCode || !savedSession.playerId || !savedSession.playerName) {
         return;
     }
+    if (savedSession.savedAt && Date.now() - savedSession.savedAt > 24 * 60 * 60 * 1000) {
+        clearMultiplayerSession();
+        return;
+    }
+    // Duplicar la pestaña copia sessionStorage: si otra pestaña viva
+    // responde por el mismo jugador, esta no restaura
+    if (await otraPestanaConMiSesion(savedSession)) {
+        sessionRestoreAttempted = false;
+        if (typeof showMessage === 'function') {
+            showMessage('⚠️ Ya tienes esta sala abierta en otra pestaña. Sigue allí o ciérrala y recarga.', 'warning');
+        }
+        return;
+    }
 
     try {
         const restoredRoomRef = database.ref(firebaseRoomsPath + savedSession.roomCode);
@@ -180,11 +287,20 @@ async function restoreMultiplayerSession() {
             clearMultiplayerSession();
             return;
         }
+        // En partida en curso el jugador debe seguir en gameData.players
+        if (roomData.gameData && roomData.gameData.gameStarted) {
+            const enPartida = Object.values(roomData.gameData.players || {})
+                .some(p => p && p.firebaseId === savedSession.playerId);
+            if (!enPartida) {
+                clearMultiplayerSession();
+                return;
+            }
+        }
 
         currentRoomCode = savedSession.roomCode;
         currentPlayerId = savedSession.playerId;
         currentPlayerName = savedSession.playerName;
-        isHost = roomData.host === currentPlayerId || Boolean(savedSession.isHost);
+        isHost = roomData.host === currentPlayerId;
         roomRef = restoredRoomRef;
 
         startPresenceHeartbeat();
@@ -233,16 +349,50 @@ const peerConnections = {}; // { remotePlayerId: RTCPeerConnection }
 const remoteStreams = {};   // { remotePlayerId: MediaStream }
 let webrtcListenerRef = null;
 
-const RTC_CONFIG = {
-    iceServers: [
+// TURN opcional: sin servidor TURN, tras NAT simétrica/CGNAT la llamada
+// puede no conectar. Para activarlo, define en firebase-config.js
+// window.ARROYO_POLI_TURN_SERVERS con tu servidor/proveedor TURN
+// (credenciales preferiblemente efímeras; nunca subas secretos al repo).
+function servidoresIce() {
+    const base = [
         { urls: 'stun:stun.l.google.com:19302' },
         { urls: 'stun:stun1.l.google.com:19302' },
         { urls: 'stun:stun2.l.google.com:19302' }
-    ]
-};
+    ];
+    const turn = window.ARROYO_POLI_TURN_SERVERS;
+    if (Array.isArray(turn)) {
+        turn.forEach(s => {
+            if (s && (typeof s.urls === 'string' || Array.isArray(s.urls))) base.push(s);
+        });
+    }
+    return base;
+}
+const RTC_CONFIG = { iceServers: servidoresIce() };
+
+// Candidatos ICE que llegan antes que la descripción remota, reintentos
+// y ofertas en curso por peer (patrón perfect negotiation)
+const colaIcePorPeer = {};
+const reintentosIcePorPeer = {};
+const haciendoOfertaPorPeer = {};
+
+async function aplicarColaIce(remotePlayerId, pc) {
+    const cola = colaIcePorPeer[remotePlayerId] || [];
+    colaIcePorPeer[remotePlayerId] = [];
+    for (const candidato of cola) {
+        try { await pc.addIceCandidate(new RTCIceCandidate(candidato)); }
+        catch (e) { /* candidato ya inválido tras renegociar */ }
+    }
+}
 
 // Normalizar array de jugadores recibido desde Firebase (Firebase elimina arrays vacíos [])
 function normalizePlayersArray(playersArr) {
+    // Firebase puede devolver arrays como objetos con claves numéricas
+    if (playersArr && !Array.isArray(playersArr) && typeof playersArr === 'object') {
+        playersArr = Object.keys(playersArr)
+            .sort((a, b) => Number(a) - Number(b))
+            .map(k => playersArr[k])
+            .filter(Boolean);
+    }
     if (!Array.isArray(playersArr)) return [];
     const startingMoney = (window.GAME_THEME && window.GAME_THEME.startingMoney) || 2500;
     const startingFollowers = (window.GAME_THEME && window.GAME_THEME.startingFollowers) || 100;
@@ -251,7 +401,11 @@ function normalizePlayersArray(playersArr) {
         id: p.id || (idx + 1),
         money: typeof p.money === 'number' ? p.money : startingMoney,
         position: typeof p.position === 'number' ? p.position : 0,
-        properties: Array.isArray(p.properties) ? p.properties : [],
+        // Firebase puede devolver properties como objeto si hay huecos
+        properties: Array.isArray(p.properties) ? p.properties
+            : (p.properties && typeof p.properties === 'object'
+                ? Object.values(p.properties).filter(v => typeof v === 'number')
+                : []),
         constructions: typeof p.constructions === 'number' ? p.constructions : 0,
         bankrupt: Boolean(p.bankrupt),
         inJail: Boolean(p.inJail),
@@ -260,7 +414,16 @@ function normalizePlayersArray(playersArr) {
         followers: typeof p.followers === 'number' ? p.followers : startingFollowers,
         rank: typeof p.rank === 'number' ? p.rank : 0,
         totalMentorias: typeof p.totalMentorias === 'number' ? p.totalMentorias : 0,
-        turnsPlayed: typeof p.turnsPlayed === 'number' ? p.turnsPlayed : 0
+        turnsPlayed: typeof p.turnsPlayed === 'number' ? p.turnsPlayed : 0,
+        pierdeTurnos: typeof p.pierdeTurnos === 'number' ? p.pierdeTurnos : 0,
+        sinCobrarAlquilerTurnos: typeof p.sinCobrarAlquilerTurnos === 'number' ? p.sinCobrarAlquilerTurnos : 0,
+        turnosAlquilerDoble: typeof p.turnosAlquilerDoble === 'number' ? p.turnosAlquilerDoble : 0,
+        inmunePerderPropiedades: typeof p.inmunePerderPropiedades === 'number' ? p.inmunePerderPropiedades : 0,
+        bonoConstruccionDoble: Boolean(p.bonoConstruccionDoble),
+        descuentoPropiedad: typeof p.descuentoPropiedad === 'number' ? p.descuentoPropiedad : 0,
+        proteccionAlquilerTurnos: typeof p.proteccionAlquilerTurnos === 'number' ? p.proteccionAlquilerTurnos : 0,
+        tiradasExtra: typeof p.tiradasExtra === 'number' ? p.tiradasExtra : 0,
+        saltarImpuesto: Boolean(p.saltarImpuesto)
     }));
 }
 
@@ -332,7 +495,23 @@ function getOrCreatePeerConnection(remotePlayerId) {
 
     pc.onconnectionstatechange = () => {
         console.log(`🔗 WebRTC [${remotePlayerId}] estado:`, pc.connectionState);
-        if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        if (pc.connectionState === 'connected') {
+            reintentosIcePorPeer[remotePlayerId] = 0;
+        } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+            // Reintento acotado con restartIce antes de cerrar
+            const intentos = reintentosIcePorPeer[remotePlayerId] || 0;
+            if (intentos < 2 && typeof pc.restartIce === 'function' &&
+                (voiceChatConnected || videoChatConnected)) {
+                reintentosIcePorPeer[remotePlayerId] = intentos + 1;
+                setTimeout(() => {
+                    if (peerConnections[remotePlayerId] !== pc) return;
+                    try { pc.restartIce(); } catch (e) {}
+                    syncLocalMediaWithPeers();
+                }, 1000 * (intentos + 1));
+            } else if (pc.connectionState === 'failed') {
+                closePeerConnection(remotePlayerId);
+            }
+        } else if (pc.connectionState === 'closed') {
             closePeerConnection(remotePlayerId);
         }
     };
@@ -371,12 +550,18 @@ async function syncLocalMediaWithPeers() {
                 }
             }
 
-            const offer = await pc.createOffer();
-            await pc.setLocalDescription(offer);
-            await sendWebRTCSignal(remoteId, {
-                type: 'offer',
-                sdp: { type: pc.localDescription.type, sdp: pc.localDescription.sdp }
-            });
+            haciendoOfertaPorPeer[remoteId] = true;
+            try {
+                const offer = await pc.createOffer();
+                if (pc.signalingState !== 'stable') return;
+                await pc.setLocalDescription(offer);
+                await sendWebRTCSignal(remoteId, {
+                    type: 'offer',
+                    sdp: { type: pc.localDescription.type, sdp: pc.localDescription.sdp }
+                });
+            } finally {
+                haciendoOfertaPorPeer[remoteId] = false;
+            }
         } catch (err) {
             console.warn('⚠️ Error negociando WebRTC con', remoteId, err);
         }
@@ -394,12 +579,25 @@ function setupWebRTCSignaling() {
         const signal = snapshot.val();
         snapshot.ref.remove().catch(() => {});
         if (!signal || !signal.from || signal.from === currentPlayerId) return;
+        // Solo señales de jugadores que están en esta sala
+        if (!playersOnline || !playersOnline[signal.from]) return;
 
         const remoteId = signal.from;
         try {
             const pc = getOrCreatePeerConnection(remoteId);
 
             if (signal.type === 'offer' && signal.sdp) {
+                // Perfect negotiation: si ambos ofertamos a la vez, el
+                // peer "educado" (id menor) cede y el otro ignora la oferta
+                const colision = haciendoOfertaPorPeer[remoteId] ||
+                    pc.signalingState !== 'stable';
+                const soyEducado = String(currentPlayerId) < String(remoteId);
+                if (colision && !soyEducado) return;
+                if (colision && soyEducado) {
+                    try {
+                        await pc.setLocalDescription({ type: 'rollback' });
+                    } catch (e) { /* navegador sin rollback: se sigue */ }
+                }
                 // Asegurar que nuestros tracks locales estén adjuntos antes de responder
                 const senders = pc.getSenders();
                 const localTracks = getLocalTracks();
@@ -414,6 +612,7 @@ function setupWebRTCSignaling() {
                 }
 
                 await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+                await aplicarColaIce(remoteId, pc);
                 const answer = await pc.createAnswer();
                 await pc.setLocalDescription(answer);
                 await sendWebRTCSignal(remoteId, {
@@ -423,10 +622,16 @@ function setupWebRTCSignaling() {
             } else if (signal.type === 'answer' && signal.sdp) {
                 if (pc.signalingState === 'have-local-offer') {
                     await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+                    await aplicarColaIce(remoteId, pc);
                 }
             } else if (signal.type === 'candidate' && signal.candidate) {
                 if (pc.remoteDescription && pc.remoteDescription.type) {
                     await pc.addIceCandidate(new RTCIceCandidate(signal.candidate));
+                } else {
+                    // Antes se descartaban: se guardan hasta tener la
+                    // descripción remota
+                    (colaIcePorPeer[remoteId] = colaIcePorPeer[remoteId] || [])
+                        .push(signal.candidate);
                 }
             }
         } catch (err) {
@@ -474,6 +679,9 @@ function closePeerConnection(remotePlayerId) {
     if (remoteStreams[remotePlayerId]) {
         delete remoteStreams[remotePlayerId];
     }
+    delete colaIcePorPeer[remotePlayerId];
+    delete reintentosIcePorPeer[remotePlayerId];
+    delete haciendoOfertaPorPeer[remotePlayerId];
     const audioEl = document.getElementById('remote-audio-' + remotePlayerId);
     if (audioEl) audioEl.remove();
 }
@@ -895,7 +1103,7 @@ function updateVoiceParticipantsList() {
             const muted = isMe ? voiceChatMuted : Boolean(p.voiceMuted);
             return `
                 <div class="participant-item">
-                    <div class="participant-name">${p.avatar || '👤'} ${p.name}${isMe ? ' (Tú)' : ''}</div>
+                    <div class="participant-name">${escapeHtmlMp(p.avatar || '👤')} ${escapeHtmlMp(p.name)}${isMe ? ' (Tú)' : ''}</div>
                     <div class="participant-status ${muted ? 'muted' : 'active'}">
                         ${muted ? '🔇' : '🎤'}
                     </div>
@@ -914,67 +1122,108 @@ function updateVoiceParticipantsList() {
 
 // ===== FUNCIONES PRINCIPALES =====
 
+
 function generateRoomCode() {
-    return Math.random().toString(36).substr(2, 6).toUpperCase();
+    const alfabeto = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    const valores = new Uint32Array(6);
+    if (window.crypto && window.crypto.getRandomValues) {
+        window.crypto.getRandomValues(valores);
+    } else {
+        for (let i = 0; i < 6; i++) valores[i] = Math.floor(Math.random() * 4294967296);
+    }
+    return Array.from(valores, v => alfabeto[v % alfabeto.length]).join('');
+}
+
+
+// Id del jugador: auth.uid si Auth anónimo funciona (espera máx. 3 s),
+// si no el id aleatorio de siempre. Así, cuando se endurezcan las
+// reglas, cada jugador solo podrá escribir su propio nodo.
+async function obtenerIdJugador() {
+    try {
+        if (window.authAnonimaPromise) {
+            const uid = await Promise.race([
+                window.authAnonimaPromise,
+                new Promise(resolve => setTimeout(() => resolve(null), 3000))
+            ]);
+            if (uid) return uid;
+        }
+        if (window.firebaseAuthUid) return window.firebaseAuthUid;
+    } catch (e) { /* seguir con id aleatorio */ }
+    return generatePlayerId();
 }
 
 function generatePlayerId() {
-    return 'player_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
+    if (window.crypto && window.crypto.randomUUID) {
+        return 'player_' + window.crypto.randomUUID();
+    }
+    const valores = new Uint32Array(4);
+    if (window.crypto && window.crypto.getRandomValues) {
+        window.crypto.getRandomValues(valores);
+    }
+    return 'player_' + Array.from(valores, v => v.toString(36)).join('_');
 }
 
 // Crear sala nueva en Firebase
+
 window.createRoom = async function() {
-    const hostName = document.getElementById('host-name').value.trim();
+    const hostName = document.getElementById('host-name').value.trim().slice(0, 15);
     if (!hostName) {
         alert('❌ Por favor ingresa tu nombre');
         return;
     }
-
     if (!isFirebaseConnected) {
         alert('❌ No hay conexión a Firebase. Verifica tu conexión a internet.');
         return;
     }
-
     try {
         cleanupListeners();
-        
-        currentRoomCode = generateRoomCode();
-        currentPlayerId = generatePlayerId();
+        currentPlayerId = await obtenerIdJugador();
         currentPlayerName = hostName;
         isHost = true;
 
-        roomRef = database.ref(firebaseRoomsPath + currentRoomCode);
-        
-        const roomData = {
-            gameId: firebaseGameId,
-            host: currentPlayerId,
-            players: {
-                [currentPlayerId]: {
-                    name: hostName,
-                    connected: true,
-                    joinedAt: firebase.database.ServerValue.TIMESTAMP,
-                    avatar: '👑',
-                    lastSeen: firebase.database.ServerValue.TIMESTAMP,
-                    voiceActive: false,
-                    voiceMuted: false,
-                    webcamActive: false
-                }
-            },
-            gameState: 'lobby',
-            createdAt: firebase.database.ServerValue.TIMESTAMP,
-            lastActivity: firebase.database.ServerValue.TIMESTAMP
-        };
-
-        await roomRef.set(roomData);
-        
+        // Transacción: si el código ya existe se aborta y se prueba otro,
+        // en vez de sobrescribir una sala ajena en curso
+        let creada = false;
+        for (let intento = 0; intento < 10 && !creada; intento++) {
+            currentRoomCode = generateRoomCode();
+            roomRef = database.ref(firebaseRoomsPath + currentRoomCode);
+            const ahora = Date.now();
+            const roomData = {
+                gameId: firebaseGameId,
+                host: currentPlayerId,
+                players: {
+                    [currentPlayerId]: {
+                        name: hostName,
+                        connected: true,
+                        joinedAt: ahora,
+                        avatar: '👑',
+                        lastSeen: ahora,
+                        voiceActive: false,
+                        voiceMuted: false,
+                        webcamActive: false,
+                        ...(window.firebaseAuthUid ? { authUid: window.firebaseAuthUid } : {})
+                    }
+                },
+                gameState: 'lobby',
+                createdAt: ahora,
+                lastActivity: ahora
+            };
+            const resultado = await roomRef.transaction(actual => {
+                if (actual) return; // abortar: código ocupado
+                return roomData;
+            });
+            creada = resultado.committed;
+        }
+        if (!creada) {
+            alert('❌ No se pudo crear la sala. Inténtalo de nuevo.');
+            return;
+        }
         setupRoomListeners();
         saveMultiplayerSession();
         startPresenceHeartbeat();
         showLobby();
         updateConnectionStatus('🟢 Sala creada exitosamente');
-        
         console.log('🔥 Sala creada en Firebase:', currentRoomCode);
-        
     } catch (error) {
         console.error('Error creando sala:', error);
         alert('❌ Error creando la sala. Inténtalo de nuevo.');
@@ -982,181 +1231,346 @@ window.createRoom = async function() {
 };
 
 // Unirse a sala existente
+
 window.joinRoom = async function() {
-    const joinName = document.getElementById('join-name').value.trim();
+    const joinName = document.getElementById('join-name').value.trim().slice(0, 15);
     const roomCode = document.getElementById('room-code').value.trim().toUpperCase();
-    
+
     if (!joinName || !roomCode) {
         alert('❌ Por favor completa todos los campos');
         return;
     }
-
     if (roomCode.length !== 6) {
         alert('❌ El código debe tener 6 caracteres');
         return;
     }
-
     if (!isFirebaseConnected) {
         alert('❌ No hay conexión a Firebase. Verifica tu conexión a internet.');
         return;
     }
-
     try {
         cleanupListeners();
-        
         roomRef = database.ref(firebaseRoomsPath + roomCode);
         const snapshot = await roomRef.once('value');
         const roomData = snapshot.val();
-        
         if (!roomData) {
             alert('❌ La sala no existe');
             return;
         }
-
         if (roomData.gameId !== firebaseGameId) {
             alert('❌ Este código pertenece a otro juego');
             return;
         }
-
-        const playerCount = Object.keys(roomData.players || {}).length;
-        
-        if (playerCount >= 4) {
-            alert('❌ La sala está llena (máximo 4 jugadores)');
-            return;
-        }
-
         if (roomData.gameState !== 'lobby') {
             alert('❌ El juego ya comenzó');
             return;
         }
+        if (contarJugadoresConectados(roomData.players) >= 4) {
+            alert('❌ La sala está llena (máximo 4 jugadores)');
+            return;
+        }
 
         currentRoomCode = roomCode;
-        currentPlayerId = generatePlayerId();
+        currentPlayerId = await obtenerIdJugador();
         currentPlayerName = joinName;
-        
-        await roomRef.child('players/' + currentPlayerId).set({
+        isHost = false;
+        const ahora = Date.now();
+        const nuevoJugador = {
             name: joinName,
             connected: true,
-            joinedAt: firebase.database.ServerValue.TIMESTAMP,
+            joinedAt: ahora,
             avatar: getRandomAvatar(),
-            lastSeen: firebase.database.ServerValue.TIMESTAMP,
+            lastSeen: ahora,
             voiceActive: false,
             voiceMuted: false,
-            webcamActive: false
+            webcamActive: false,
+            ...(window.firebaseAuthUid ? { authUid: window.firebaseAuthUid } : {})
+        };
+        // Transacción sobre la sala: revalida lobby y máximo en el momento
+        // de escribir (dos uniones simultáneas ya no crean un 5º jugador)
+        const resultado = await roomRef.transaction(sala => {
+            if (!sala || sala.gameId !== firebaseGameId || sala.gameState !== 'lobby') return;
+            const jugadores = sala.players || {};
+            const conectados = Object.keys(jugadores)
+                .filter(id => jugadores[id] && jugadores[id].connected !== false && !jugadores[id].left)
+                .length;
+            if (conectados >= 4) return;
+            // Nombre único en la sala: si ya existe, sufijo (2), (3)...
+            const nombres = Object.values(jugadores)
+                .filter(p => p && p.connected !== false && !p.left)
+                .map(p => String(p.name || '').toLowerCase());
+            if (nombres.includes(nuevoJugador.name.toLowerCase())) {
+                let n = 2;
+                while (nombres.includes((nuevoJugador.name + ' (' + n + ')').toLowerCase())) n++;
+                const sufijo = ' (' + n + ')';
+                nuevoJugador.name = nuevoJugador.name.slice(0, 15 - sufijo.length) + sufijo;
+            }
+            jugadores[currentPlayerId] = nuevoJugador;
+            sala.players = jugadores;
+            sala.lastActivity = ahora;
+            return sala;
         });
-        
+        if (!resultado.committed) {
+            const snap2 = await roomRef.once('value');
+            const sala2 = snap2.val();
+            if (sala2 && sala2.gameState !== 'lobby') {
+                alert('❌ El juego ya comenzó');
+            } else {
+                alert('❌ La sala está llena (máximo 4 jugadores)');
+            }
+            currentRoomCode = null;
+            currentPlayerId = null;
+            return;
+        }
+        currentPlayerName = nuevoJugador.name;
         setupRoomListeners();
         saveMultiplayerSession();
         startPresenceHeartbeat();
         showLobby();
         updateConnectionStatus('🟢 Conectado a la sala');
-        
         console.log('🔥 Unido a sala Firebase:', roomCode);
-        
     } catch (error) {
         console.error('Error uniéndose a sala:', error);
         alert('❌ Error uniéndose a la sala. Verifica el código.');
     }
 };
 
+
+let roomListenerRefs = [];
 function cleanupListeners() {
     cleanupAllWebRTC();
-    if (roomRef && listenersSetup) {
-        roomRef.off();
-        listenersSetup = false;
-        console.log('🧹 Listeners anteriores limpiados');
+    roomListenerRefs.forEach(ref => { try { ref.off(); } catch (e) {} });
+    roomListenerRefs = [];
+    if (roomRef) {
+        try {
+            roomRef.child('players').off();
+            roomRef.child('gameState').off();
+            roomRef.child('gameData').off();
+            roomRef.child('host').off();
+            roomRef.off();
+        } catch (e) {}
     }
+    listenersSetup = false;
+    window.latestFirebaseGameData = null;
+    window.lastGameUpdate = 0;
+    window.lastAppliedSyncSeq = 0;
+    window.lastTurnState = undefined;
+    window.syncInProgress = false;
+    if (typeof stopTurnStateMonitor === 'function') stopTurnStateMonitor();
+    console.log('🧹 Listeners anteriores limpiados');
+}
+
+
+// ===== Rescate si se va el host o el jugador en turno =====
+let hostActualSala = null;
+let rescateTurnoTimer = null;
+
+function sucesorHost(playersMap) {
+    const conectados = getSortedPlayerIds(playersMap)
+        .filter(id => isPlayerConnected(playersMap[id], id));
+    return conectados.length ? conectados[0] : null;
+}
+
+// Si el host se desconectó/abandonó, el primer conectado hereda el host
+function comprobarHost(playersMap) {
+    if (!roomRef || !currentPlayerId) return;
+    const hostData = hostActualSala ? playersMap[hostActualSala] : null;
+    const hostPresente = hostActualSala && isPlayerConnected(hostData, hostActualSala);
+    isHost = hostActualSala === currentPlayerId;
+    if (hostPresente) return;
+    const sucesor = sucesorHost(playersMap);
+    if (!sucesor || sucesor !== currentPlayerId) return;
+    roomRef.child('host').transaction(actual => {
+        // Solo heredar si el host registrado sigue siendo el ausente
+        if (actual && actual !== hostActualSala) return;
+        return currentPlayerId;
+    }).then(resultado => {
+        if (resultado.committed) {
+            isHost = true;
+            console.log('👑 Host heredado por', currentPlayerName);
+            updateStartButton(contarJugadoresConectados(playersOnline));
+        }
+    }).catch(() => {});
+}
+
+// Si el jugador en turno lleva 20 s desconectado (o abandonó), el host
+// pasa el turno al siguiente jugador conectado y no eliminado
+function comprobarTurnoAbandonado() {
+    if (!roomRef || !isHost) return;
+    const gameData = window.latestFirebaseGameData;
+    if (!gameData || !gameData.gameStarted || !Array.isArray(gameData.players)) return;
+    const enTurno = gameData.players[(gameData.currentPlayer || 1) - 1];
+    if (!enTurno || !enTurno.firebaseId) return;
+    // Quien debe actuar puede ser el controlador del turno, no el objetivo
+    const actorId = actorFirebaseIdDelTurno(gameData);
+    if (!actorId || actorId === currentPlayerId) return;
+    const presencia = playersOnline[actorId];
+    if (isPlayerConnected(presencia, actorId)) return;
+    const abandonoExplicito = presencia && presencia.left;
+    const espera = abandonoExplicito ? 1000 : 20000;
+    if (rescateTurnoTimer) return;
+    rescateTurnoTimer = setTimeout(async () => {
+        rescateTurnoTimer = null;
+        try {
+            await roomRef.child('gameData').transaction(datos => {
+                if (!datos || !datos.gameStarted || !Array.isArray(datos.players)) return;
+                const actual = datos.players[(datos.currentPlayer || 1) - 1];
+                if (!actual || actual.firebaseId !== enTurno.firebaseId) return;
+                if (actorFirebaseIdDelTurno(datos) !== actorId) return;
+                // Siguiente conectado y no eliminado
+                let siguiente = datos.currentPlayer;
+                for (let i = 0; i < datos.players.length; i++) {
+                    siguiente = (siguiente % datos.players.length) + 1;
+                    const candidato = datos.players[siguiente - 1];
+                    if (!candidato.bankrupt &&
+                        isPlayerConnected(playersOnline[candidato.firebaseId], candidato.firebaseId)) {
+                        break;
+                    }
+                }
+                if (siguiente === datos.currentPlayer) return;
+                datos.currentPlayer = siguiente;
+                datos.turnPhase = 'roll';
+                datos.syncSeq = (datos.syncSeq || 0) + 1;
+                datos.lastUpdate = Date.now();
+                datos.lastAction = {
+                    type: 'nextPlayer',
+                    data: { motivo: 'jugador-desconectado', jugadorSaltado: actual.firebaseId },
+                    playerId: currentPlayerId,
+                    playerName: currentPlayerName,
+                    timestamp: Date.now()
+                };
+                if (datos.estadoExtra) {
+                    datos.estadoExtra.debeSeguitTirando = false;
+                    datos.estadoExtra.doblesConsecutivos = 0;
+                    // La oferta pendiente del turno saltado se cancela y
+                    // el control sobre ese jugador consume un turno
+                    const oferta = datos.estadoExtra.intercambio;
+                    if (oferta && oferta.estado === 'pendiente') {
+                        oferta.estado = 'cancelada';
+                        oferta.motivo = 'Turno saltado por desconexión';
+                        oferta.version = (oferta.version || 1) + 1;
+                    }
+                    const control = datos.estadoExtra.controlTurnos;
+                    if (control && control.objetivoId === actual.id &&
+                            control.turnosRestantes > 0) {
+                        control.turnosRestantes--;
+                        control.version = (control.version || 1) + 1;
+                    }
+                    datos.estadoExtra.cartaPendiente = null;
+                    datos.estadoExtra.tipoCartaPendiente = null;
+                    datos.estadoExtra.jugadorCartaPendiente = null;
+                    datos.estadoExtra.rentaPendiente = null;
+                    if (datos.estadoExtra.subasta) {
+                        datos.estadoExtra.subasta.activa = false;
+                    }
+                }
+                return datos;
+            });
+            console.log('⏭️ Turno saltado por desconexión de', enTurno.name);
+        } catch (e) {
+            console.warn('No se pudo saltar el turno abandonado:', e);
+        }
+    }, espera);
 }
 
 function setupRoomListeners() {
     if (!roomRef || listenersSetup) return;
-    
+
     listenersSetup = true;
     setupWebRTCSignaling();
-    
-    roomRef.child('players').on('value', (snapshot) => {
+    const playersRef = roomRef.child('players');
+    const gameStateRefLocal = roomRef.child('gameState');
+    const gameDataRefLocal = roomRef.child('gameData');
+    const hostRef = roomRef.child('host');
+    roomListenerRefs = [playersRef, gameStateRefLocal, gameDataRefLocal, hostRef];
+
+    hostRef.on('value', (snapshot) => {
+        hostActualSala = snapshot.val();
+        isHost = hostActualSala === currentPlayerId;
+        comprobarHost(playersOnline);
+        updateStartButton(contarJugadoresConectados(playersOnline));
+    });
+
+    let firmaJugadores = '';
+    playersRef.on('value', (snapshot) => {
         const players = snapshot.val() || {};
-        console.log('👥 Firebase - Cambio en jugadores:', players);
-        
         const prevPlayerIds = Object.keys(playersOnline || {});
         playersOnline = players;
-        updatePlayersDisplay(players);
-        updateStartButton(Object.keys(players).length);
-        updateVoiceParticipantsList();
-        
-        // Si tenemos audio o video activo y entró un nuevo jugador, conectar WebRTC con él
+        // El heartbeat cambia lastSeen cada 10 s: si solo cambia eso, no
+        // re-renderizar listas en todos los clientes
+        const firma = JSON.stringify(Object.keys(players).sort().map(id => {
+            const p = players[id] || {};
+            return [id, p.name, p.avatar, p.connected, p.isHost, p.left];
+        }));
+        const soloHeartbeat = firma === firmaJugadores;
+        firmaJugadores = firma;
+        if (!soloHeartbeat) {
+            updatePlayersDisplay(players);
+            updateStartButton(contarJugadoresConectados(players));
+            updateVoiceParticipantsList();
+        }
+        comprobarHost(players);
+        comprobarTurnoAbandonado();
+
         const currentIds = Object.keys(players);
         const hasNewPeer = currentIds.some(id => id !== currentPlayerId && !prevPlayerIds.includes(id));
         if (hasNewPeer && (voiceChatConnected || videoChatConnected)) {
             setTimeout(() => { syncLocalMediaWithPeers(); }, 400);
         }
-
-        // Actualizar panel multiplayer si estamos en juego
-        if (document.getElementById('game-container').style.display === 'block') {
+        if (!soloHeartbeat &&
+            document.getElementById('game-container').style.display === 'block') {
             addMultiplayerGameInfo();
             updateWebcamPlayerNames();
         }
-        
-        if (currentPlayerId && players[currentPlayerId]) {
-            if (!window.lastSeenUpdate || Date.now() - window.lastSeenUpdate > 30000) {
-                roomRef.child('players/' + currentPlayerId + '/lastSeen').set(firebase.database.ServerValue.TIMESTAMP);
-                window.lastSeenUpdate = Date.now();
-            }
-        }
-        
-        console.log('✅ Lista de jugadores actualizada, total:', Object.keys(players).length);
     });
-    
-    roomRef.child('gameState').on('value', (snapshot) => {
-        const gameState = snapshot.val();
-        console.log('🎮 Firebase - Estado del juego cambió a:', gameState);
-        
-        if (gameState === 'playing') {
-            console.log('🚀 Iniciando transición a pantalla de juego...');
+
+    gameStateRefLocal.on('value', (snapshot) => {
+        const estadoSala = snapshot.val();
+        if (estadoSala === 'playing') {
             showGameScreen();
         }
     });
-    
-    // Listener para sincronización completa del juego
-    roomRef.child('gameData').on('value', (snapshot) => {
+
+    // Sincronización por secuencia monótona (syncSeq), no por reloj del emisor
+    gameDataRefLocal.on('value', (snapshot) => {
         const gameData = snapshot.val();
         if (gameData && gameData.gameStarted) {
-            window.latestFirebaseGameData = gameData;
-            console.log('🔄 === FIREBASE LISTENER ACTIVADO ===');
-            console.log('📊 Datos del snapshot:', {
-                currentPlayer: gameData.currentPlayer,
-                gameStarted: gameData.gameStarted,
-                playersCount: gameData.players ? gameData.players.length : 0,
-                lastAction: gameData.lastAction ? gameData.lastAction.type : 'ninguna'
-            });
-            
-            if (gameData.lastUpdate && window.lastGameUpdate && gameData.lastUpdate <= window.lastGameUpdate) {
-                console.log('⏭️ Saltando sincronización - datos no más recientes');
+            const seq = typeof gameData.syncSeq === 'number' ? gameData.syncSeq : null;
+            if (seq !== null && window.lastAppliedSyncSeq && seq <= window.lastAppliedSyncSeq) {
                 return;
             }
-            
+            if (seq === null && gameData.lastUpdate && window.lastGameUpdate &&
+                gameData.lastUpdate < window.lastGameUpdate) {
+                return;
+            }
+            window.latestFirebaseGameData = gameData;
+            if (seq !== null) window.lastAppliedSyncSeq = seq;
             window.lastGameUpdate = gameData.lastUpdate || Date.now();
-            syncCompleteGameState(gameData);
-        } else {
-            console.log('⚠️ Datos de juego no válidos o juego no iniciado');
+            // Eco de mi propia acción: mi estado local ya la incluye y
+            // puede haber avanzado desde la foto (popup de la casilla,
+            // renta pendiente, fase tras dobles). Reaplicarla revertía
+            // ese avance y dejaba el turno colgado.
+            const esEcoPropio = gameData.lastAction &&
+                gameData.lastAction.instancia === instanciaCliente;
+            if (!esEcoPropio) {
+                syncCompleteGameState(gameData);
+            }
+            comprobarTurnoAbandonado();
         }
     });
-    
-    // Listener para estado de webcams y voz
-    roomRef.child('players').on('child_changed', (snapshot) => {
+
+    playersRef.on('child_changed', (snapshot) => {
         const playerId = snapshot.key;
         const playerData = snapshot.val();
-        
         if (playerData && playersOnline[playerId]) {
             playersOnline[playerId] = { ...playersOnline[playerId], ...playerData };
             updateVoiceParticipantsList();
-            
             if (document.getElementById('game-container').style.display === 'block') {
                 updateWebcamPlayerNames();
             }
         }
     });
-    
+
     console.log('✅ Listeners configurados');
 }
 
@@ -1206,101 +1620,95 @@ function initializeGame(playersOnline) {
 }
 
 // Iniciar juego multiplayer
+
 window.startMultiplayerGame = async function() {
-    console.log('🚀 === INICIANDO JUEGO MULTIPLAYER ===');
-    console.log('👑 Es host:', isHost);
-    console.log('🔥 Firebase conectado:', isFirebaseConnected);
-    console.log('🏠 Sala actual:', currentRoomCode);
-    console.log('👥 Jugadores online:', playersOnline);
-    
     if (!isHost) {
-        console.error('❌ No es el host');
         alert('❌ Solo el host puede iniciar el juego');
         return;
     }
-    
-    const playerCount = getSortedPlayerIds(playersOnline)
-        .filter(id => isPlayerConnected(playersOnline[id], id)).length;
-    console.log('👥 Número de jugadores:', playerCount);
-    
-    if (playerCount < 2) {
-        console.error('❌ Muy pocos jugadores');
-        alert('❌ Se necesitan al menos 2 jugadores');
+    if (!roomRef || !isFirebaseConnected) {
+        alert('❌ Sin conexión a la sala');
         return;
     }
-
-    if (!roomRef) {
-        console.error('❌ No hay referencia de sala');
-        alert('❌ No hay conexión a la sala');
-        return;
-    }
-
-    if (!isFirebaseConnected) {
-        console.error('❌ Firebase desconectado');
-        alert('❌ Sin conexión a Firebase');
-        return;
-    }
-
+    const startBtn = document.getElementById('start-multiplayer-btn');
     try {
-        console.log('🔧 Paso 1: Deshabilitando botón...');
-        const startBtn = document.getElementById('start-multiplayer-btn');
         if (startBtn) {
             startBtn.disabled = true;
             startBtn.textContent = '🔄 Iniciando...';
-            console.log('🔘 Botón deshabilitado');
         }
-        
-        console.log('🔧 Paso 2: Generando datos del juego...');
+        // Revalidar con datos frescos: sala en lobby y 2-4 conectados
+        const snap = await roomRef.once('value');
+        const sala = snap.val();
+        if (!sala || sala.gameState !== 'lobby') {
+            alert('❌ La partida ya comenzó');
+            return;
+        }
+        if (sala.host !== currentPlayerId) {
+            isHost = false;
+            alert('❌ Solo el host puede iniciar el juego');
+            return;
+        }
+        const conectados = contarJugadoresConectados(sala.players);
+        if (conectados < 2) {
+            alert('❌ Se necesitan al menos 2 jugadores conectados');
+            if (startBtn) {
+                startBtn.disabled = false;
+                updateStartButton(conectados);
+            }
+            return;
+        }
+        playersOnline = sala.players || {};
         const gameData = initializeGame(playersOnline);
-        
-        console.log('🎮 Datos del juego generados:', gameData);
-        console.log('👥 Jugadores en gameData:', gameData.players.length);
-        
-        console.log('🔧 Paso 3: Guardando en Firebase...');
-        // Asegurar que el tablero se incluya en el estado inicial
         if (typeof window.boardCells !== 'undefined') {
-            gameData.boardCells = [...window.boardCells];
+            gameData.boardCells = JSON.parse(JSON.stringify(window.boardCells));
         }
-        
-        const updateData = {
-            gameState: 'playing',
-            gameData: gameData,
-            startedAt: firebase.database.ServerValue.TIMESTAMP
-        };
-        
-        console.log('💾 Datos a guardar:', updateData);
-        await roomRef.update(updateData);
-        
-        console.log('✅ Datos guardados en Firebase exitosamente');
-        console.log('🔧 Paso 4: El listener debería activarse automáticamente...');
-        
-        // Verificar después de 2 segundos si la pantalla cambió
+        gameData.syncSeq = 1;
+        gameData.estadoExtra = estadoExtraActual();
+        // Transacción: un segundo arranque no resetea la partida y se
+        // revalidan los conectados en el momento de escribir
+        let motivoArranque = '';
+        const resultado = await roomRef.transaction(actual => {
+            if (!actual || actual.gameState !== 'lobby' || actual.host !== currentPlayerId) {
+                motivoArranque = 'ya-comenzo';
+                return;
+            }
+            const conectadosAhora = contarJugadoresConectados(actual.players);
+            const idsEnPartida = gameData.players.map(p => p.firebaseId);
+            const todosSiguen = idsEnPartida.every(id =>
+                isPlayerConnected((actual.players || {})[id], id));
+            if (conectadosAhora < 2 || !todosSiguen) {
+                motivoArranque = 'sin-conectados';
+                return;
+            }
+            actual.gameState = 'playing';
+            actual.gameData = gameData;
+            actual.startedAt = Date.now();
+            return actual;
+        });
+        if (!resultado.committed) {
+            alert(motivoArranque === 'sin-conectados'
+                ? '❌ Alguien se desconectó: se necesitan al menos 2 jugadores conectados'
+                : '❌ La partida ya comenzó');
+            if (startBtn) {
+                startBtn.disabled = false;
+                updateStartButton(contarJugadoresConectados(playersOnline));
+            }
+            return;
+        }
         setTimeout(() => {
             const gameContainer = document.getElementById('game-container');
             const lobbyScreen = document.getElementById('lobby-screen');
-            
-            if (gameContainer && gameContainer.style.display === 'block') {
-                console.log('✅ Pantalla de juego mostrada correctamente');
-            } else if (lobbyScreen && lobbyScreen.style.display !== 'none') {
-                console.warn('⚠️ Aún en lobby - forzando transición...');
+            if (gameContainer && gameContainer.style.display !== 'block' &&
+                lobbyScreen && lobbyScreen.style.display !== 'none') {
                 showGameScreen();
             }
         }, 2000);
-        
-        console.log('✅ === PROCESO INICIADO EXITOSAMENTE ===');
-        
     } catch (error) {
-        console.error('❌ === ERROR INICIANDO JUEGO ===');
-        console.error('❌ Error completo:', error);
-        console.error('❌ Stack trace:', error.stack);
-        
+        console.error('❌ Error iniciando juego:', error);
         alert('❌ Error iniciando el juego: ' + error.message);
-        
-        const startBtn = document.getElementById('start-multiplayer-btn');
         if (startBtn) {
             startBtn.disabled = false;
-            startBtn.textContent = '🚀 EMPEZAR JUEGO';
-            console.log('🔘 Botón rehabilitado');
+            updateStartButton(contarJugadoresConectados(playersOnline));
         }
     }
 };
@@ -1339,7 +1747,7 @@ function showLobby() {
     if (playersOnline && Object.keys(playersOnline).length > 0) {
         console.log('🔄 Actualizando lista con jugadores existentes:', playersOnline);
         updatePlayersDisplay(playersOnline);
-        updateStartButton(Object.keys(playersOnline).length);
+        updateStartButton(contarJugadoresConectados(playersOnline));
     }
 }
 
@@ -1475,7 +1883,7 @@ function addMultiplayerGameInfo() {
     const playerCount = sortedIds.length;
     let html = `
         <div class="mp-card-header">
-            <span class="mp-room-badge">🟢 Sala: <strong>${currentRoomCode || '---'}</strong></span>
+            <span class="mp-room-badge">🟢 Sala: <strong>${escapeHtmlMp(currentRoomCode || '---')}</strong></span>
             <span class="mp-players-count">👥 ${playerCount}/4</span>
         </div>
         <div class="mp-players-chips">
@@ -1490,8 +1898,8 @@ function addMultiplayerGameInfo() {
         const badge = isCurrentPlayer ? ' (TÚ)' : '';
         
         html += `
-            <span class="mp-player-chip ${isCurrentPlayer ? 'mp-chip-self' : ''}" title="${player.name}">
-                ${status}${avatar} ${player.name}${badge}
+            <span class="mp-player-chip ${isCurrentPlayer ? 'mp-chip-self' : ''}" title="${escapeHtmlMp(player.name)}">
+                ${status}${escapeHtmlMp(avatar)} ${escapeHtmlMp(player.name)}${badge}
             </span>
         `;
     });
@@ -1568,26 +1976,35 @@ function initializeRealGame() {
             window.turnPhase = 'roll';
         }
         
-        // Inicializar variables específicas del juego de dados
-        window.doblesConsecutivos = 0;
-        window.debeSeguitTirando = false;
-        window.lastRoll = 0;
-        
-        // Inicializar otras variables críticas del juego
-        window.cartaPendiente = null;
-        window.tipoCartaPendiente = null;
-        window.jugadorCartaPendiente = null;
-        window.rentaPendiente = null;
-        window.subastaActiva = false;
-        window.propiedadEnSubasta = null;
-        window.jugadoresSubasta = [];
-        window.pujaActual = 0;
-        window.pujadorActual = 0;
+        // Estado extra: restaurar el sincronizado en vez de resetearlo
         window.intercambioActivo = false;
         window.playerFollowers = {};
         window.playerAchievements = {};
-        window.cartasEspecialesGuardadas = {};
-        window.proteccionesActivas = {};
+        if (window.latestFirebaseGameData && window.latestFirebaseGameData.estadoExtra) {
+            aplicarEstadoExtra(window.latestFirebaseGameData.estadoExtra);
+        } else {
+            window.doblesConsecutivos = 0;
+            window.debeSeguitTirando = false;
+            window.lastRoll = 0;
+            window.cartaPendiente = null;
+            window.tipoCartaPendiente = null;
+            window.jugadorCartaPendiente = null;
+            window.rentaPendiente = null;
+            window.subastaActiva = false;
+            window.propiedadEnSubasta = null;
+            window.jugadoresSubasta = [];
+            window.pujaActual = 0;
+            window.pujadorActual = 0;
+            window.cartasEspecialesGuardadas = {};
+            window.proteccionesActivas = {};
+            window.deudasPendientes = {};
+            window.contadorBancarrotas = {};
+        }
+        if (window.latestFirebaseGameData &&
+            Array.isArray(window.latestFirebaseGameData.boardCells) &&
+            window.latestFirebaseGameData.boardCells.length) {
+            window.boardCells = JSON.parse(JSON.stringify(window.latestFirebaseGameData.boardCells));
+        }
         
         // Inicializar arrays y objetos para evitar errores de undefined
         if (!window.players || !Array.isArray(window.players)) {
@@ -1608,10 +2025,13 @@ function initializeRealGame() {
         
         // Determinar si es mi turno
         const currentPlayerData = window.players[window.currentPlayer - 1];
-        isMyTurn = currentPlayerData && currentPlayerData.firebaseId === currentPlayerId;
+        isMyTurn = calcularEsMiTurno();
         
-        // Inicializar propiedades del tablero
-        if (typeof window.initializeProperties === 'function') {
+        // Inicializar propiedades solo en partida nueva sin tablero guardado
+        const hayTableroGuardado = window.latestFirebaseGameData &&
+            Array.isArray(window.latestFirebaseGameData.boardCells) &&
+            window.latestFirebaseGameData.boardCells.length > 0;
+        if (!hayTableroGuardado && typeof window.initializeProperties === 'function') {
             window.initializeProperties();
         }
         
@@ -1620,9 +2040,13 @@ function initializeRealGame() {
             window.initBoard();
         }
         
-        // Inicializar sistemas adicionales
-        if (typeof window.inicializarCartasGuardadas === 'function') {
+        // Sistemas adicionales sin pisar cartas guardadas restauradas
+        if (typeof window.inicializarCartasGuardadas === 'function' &&
+            !Object.keys(window.cartasEspecialesGuardadas || {}).length) {
             window.inicializarCartasGuardadas();
+        }
+        if (window.latestFirebaseGameData && window.latestFirebaseGameData.estadoExtra) {
+            aplicarEstadoExtra(window.latestFirebaseGameData.estadoExtra);
         }
         
         if (typeof window.inicializarSistemasLlados === 'function') {
@@ -1648,6 +2072,8 @@ function initializeRealGame() {
         
         // Activar interceptores para sincronización - esperar a que las funciones estén disponibles
         waitForGameFunctions();
+        // Si se recargó a mitad de turno, reabrir el popup de la casilla
+        setTimeout(restaurarPopupPendiente, 600);
         
         // Intentar cargar estado guardado después de la inicialización
         setTimeout(() => {
@@ -1668,7 +2094,7 @@ function initializeRealGame() {
                     ⚠️ <strong>Error cargando tablero</strong><br>
                     <div style="font-size: 16px; margin-top: 15px;">
                         👥 Jugadores conectados: ${Object.keys(playersOnline).length}<br>
-                        🏠 Sala: ${currentRoomCode}<br><br>
+                        🏠 Sala: ${escapeHtmlMp(currentRoomCode)}<br><br>
                         <em>Recarga la página e intenta de nuevo</em>
                     </div>
                 </div>
@@ -1689,7 +2115,12 @@ async function loadGameStateFromFirebase() {
         
         const snapshot = await roomRef.child('gameData').once('value');
         const gameData = snapshot.val();
-        
+
+        if (gameData && typeof gameData.syncSeq === 'number' &&
+            window.lastAppliedSyncSeq && gameData.syncSeq <= window.lastAppliedSyncSeq) {
+            console.log('⏭️ Estado persistente más antiguo que el aplicado; se ignora');
+            return;
+        }
         if (gameData && gameData.gameStarted && gameData.lastAction) {
             console.log('📊 Estado encontrado, restaurando partida en curso...');
             console.log('🕐 Última acción:', gameData.lastAction.type, 'por', gameData.lastAction.playerName);
@@ -1746,9 +2177,16 @@ async function loadGameStateFromFirebase() {
                 }
             }
             
+            // Estado extra completo (intercambio, control, deudas, logros)
+            if (gameData.estadoExtra) aplicarEstadoExtra(gameData.estadoExtra);
+            if (typeof gameData.syncSeq === 'number') {
+                window.lastAppliedSyncSeq = gameData.syncSeq;
+            }
+            window.latestFirebaseGameData = gameData;
+
             // Actualizar variable global isMyTurn
             const currentPlayerData = window.players && window.players[window.currentPlayer - 1];
-            isMyTurn = currentPlayerData && currentPlayerData.firebaseId === currentPlayerId;
+            isMyTurn = calcularEsMiTurno();
             
             console.log('✅ === ESTADO RESTAURADO EXITOSAMENTE ===');
             console.log('🎯 Es mi turno:', isMyTurn);
@@ -1786,6 +2224,7 @@ async function loadGameStateFromFirebase() {
                 
                 // Mostrar notificación de partida restaurada
                 showGameRestoredNotification();
+                restaurarPopupPendiente();
                 
             }, 500);
             
@@ -1871,6 +2310,14 @@ function startTurnStateMonitor() {
             if (window.gameState === 'playing' && window.players && window.players.length > 0) {
                 const currentState = updateAndVerifyTurnState();
                 
+                if (window.lastTurnState === undefined) {
+                    // Primer tick tras cargar/recargar: respetar la fase
+                    // guardada (antes forzaba roll = segunda tirada)
+                    window.lastTurnState = currentState;
+                    forceButtonStateUpdate();
+                    updateTurnIndicator();
+                    return;
+                }
                 // Si detecta cambio en el estado, forzar actualización
                 if (currentState !== window.lastTurnState) {
                     console.log('🔄 Monitor detectó cambio de turno:', window.lastTurnState, '->', currentState);
@@ -1964,14 +2411,24 @@ function forceButtonStateUpdate() {
         }
         
         // Otros botones
-        [buyBtn, buildBtn, jailBtn, tradeBtn].forEach(btn => {
+        [buyBtn, buildBtn, jailBtn].forEach(btn => {
             if (btn) {
                 btn.disabled = !myTurnVerified;
-                btn.style.cssText = myTurnVerified ? 
-                    'opacity: 1; pointer-events: auto; filter: none;' : 
+                btn.style.cssText = myTurnVerified ?
+                    'opacity: 1; pointer-events: auto; filter: none;' :
                     'opacity: 0.5; pointer-events: none; filter: grayscale(1);';
             }
         });
+        if (tradeBtn) {
+            const oferta = window.ofertaIntercambio;
+            const meAfecta = Boolean(oferta &&
+                typeof window.esActorLocalDe === 'function' &&
+                (window.esActorLocalDe(oferta.de) || window.esActorLocalDe(oferta.para)));
+            tradeBtn.disabled = !(myTurnVerified || meAfecta);
+            tradeBtn.style.cssText = (myTurnVerified || meAfecta) ?
+                'opacity: 1; pointer-events: auto; filter: none;' :
+                'opacity: 0.5; pointer-events: none; filter: grayscale(1);';
+        }
         
         console.log('✅ Actualización forzada de botones completada');
         
@@ -1995,11 +2452,8 @@ function activatePlayerTurnImmediately() {
         
         console.log('🎯 Activando turno - Es mi turno confirmado');
         
-        // Asegurar que la fase esté en 'roll' para la primera tirada
-        if (window.turnPhase !== 'roll') {
-            console.log('🔄 Corrigiendo fase del turno a "roll"');
-            window.turnPhase = 'roll';
-        }
+        // Respetar la fase guardada: si ya tiró (action), no puede repetir
+        if (!window.turnPhase) window.turnPhase = 'roll';
         
         // Resetear variables de dobles si es necesario
         if (typeof window.debeSeguitTirando === 'undefined') {
@@ -2052,7 +2506,7 @@ function forceActivateMyTurn() {
             return;
         }
         
-        const shouldBeMyTurn = currentPlayerData.firebaseId === currentPlayerId;
+        const shouldBeMyTurn = calcularEsMiTurno();
         
         console.log('🔍 Verificación de emergencia:');
         console.log('  🆔 Mi Firebase ID:', currentPlayerId);
@@ -2067,8 +2521,7 @@ function forceActivateMyTurn() {
         
         // Forzar actualización de estado
         isMyTurn = true;
-        window.turnPhase = 'roll';
-        window.debeSeguitTirando = false;
+        if (!window.turnPhase) window.turnPhase = 'roll';
         
         console.log('🔄 Forzando activación del turno...');
         
@@ -2120,7 +2573,7 @@ function updateAndVerifyTurnState() {
         return false;
     }
     
-    const shouldBeMyTurn = currentPlayerData.firebaseId === currentPlayerId;
+    const shouldBeMyTurn = calcularEsMiTurno();
     
     if (isMyTurn !== shouldBeMyTurn) {
         console.log('🔄 Actualizando estado de turno:');
@@ -2309,7 +2762,7 @@ function showTurnErrorNotification(message) {
                     ⚠️ Error de Turno
                 </div>
                 <div style="font-size: 14px; opacity: 0.9;">
-                    ${message}
+                    ${escapeHtmlMp(message)}
                 </div>
             </div>
         `;
@@ -2426,13 +2879,24 @@ function updateControlsForTurn() {
             nextBtn.style.display = 'none';
         }
         
-        // Botones de acción secundarios
-        [buyBtn, buildBtn, jailBtn, tradeBtn].forEach(btn => {
+        // Botones de acción secundarios (intercambiar también se habilita
+        // para ver/responder una oferta aunque no sea mi turno)
+        [buyBtn, buildBtn, jailBtn].forEach(btn => {
             if (btn) {
                 btn.disabled = !isMyTurn;
                 btn.style.cssText = isMyTurn ? activeStyle : disabledStyle;
             }
         });
+        if (tradeBtn) {
+            const oferta = window.ofertaIntercambio;
+            const meAfecta = Boolean(oferta &&
+                typeof window.esActorLocalDe === 'function' &&
+                (window.esActorLocalDe(oferta.de) || window.esActorLocalDe(oferta.para)));
+            const puede = isMyTurn || meAfecta;
+            tradeBtn.disabled = !puede;
+            tradeBtn.style.cssText = puede ? activeStyle : disabledStyle;
+            tradeBtn.textContent = meAfecta ? '🔄 VER OFERTA' : '🔄 INTERCAMBIAR';
+        }
         
         console.log('🎮 === CONTROLES ACTUALIZADOS ===');
         console.log('🎯 Es mi turno:', isMyTurn);
@@ -2498,14 +2962,27 @@ function updateTurnIndicator() {
             return;
         }
         
-        const isMyTurnNow = currentPlayerData.firebaseId === currentPlayerId;
+        const isMyTurnNow = calcularEsMiTurno();
         
         // Determinar el estado del turno y los colores apropiados
         let turnText, bgColor, pulseClass, actionText, borderColor;
         
+        const control = window.controlTurnos;
+        const turnoControlado = control && control.turnosRestantes > 0 &&
+            control.objetivoId === window.currentPlayer;
+        const controladorData = turnoControlado
+            ? window.players[control.controladorId - 1] : null;
+
         if (isMyTurnNow) {
             // Verificar si debe seguir tirando por dobles
-            if (window.debeSeguitTirando && window.turnPhase === 'roll') {
+            if (turnoControlado && controladorData &&
+                    controladorData.firebaseId === currentPlayerId) {
+                turnText = `🎮 CONTROLAS EL TURNO DE ${escapeHtmlMp(String(currentPlayerData.name || 'Jugador').toUpperCase())}`;
+                bgColor = 'linear-gradient(45deg, #7c3aed, #4f46e5)';
+                borderColor = '#fde047';
+                actionText = 'Decides tú en su lugar este turno';
+                pulseClass = 'style="animation: pulse 1.2s infinite;"';
+            } else if (window.debeSeguitTirando && window.turnPhase === 'roll') {
                 turnText = '🎲 ¡DEBES TIRAR DE NUEVO!';
                 bgColor = 'linear-gradient(45deg, #ff6b35, #f7931e)'; // Naranja llamativo
                 borderColor = '#ff4500';
@@ -2525,10 +3002,12 @@ function updateTurnIndicator() {
                 pulseClass = 'style="animation: pulse 1s infinite;"';
             }
         } else {
-            turnText = `⏳ Turno de ${currentPlayerData.name || 'Jugador'}`;
+            turnText = `⏳ Turno de ${escapeHtmlMp(currentPlayerData.name || 'Jugador')}`;
             bgColor = '#6c757d';
             borderColor = 'transparent';
-            actionText = '🔒 Esperando tu turno...';
+            actionText = turnoControlado && controladorData
+                ? `🎮 Lo controla ${escapeHtmlMp(controladorData.name || 'otro jugador')}`
+                : '🔒 Esperando tu turno...';
             pulseClass = '';
         }
         
@@ -2557,7 +3036,7 @@ function updateTurnIndicator() {
                 ${isMyTurnNow ? '<div style="position: absolute; top: 0; left: 0; right: 0; height: 3px; background: linear-gradient(90deg, #ffd700, #ffed4e, #ffd700); animation: shimmer 2s infinite;"></div>' : ''}
                 <div style="font-size: 14px; font-weight: bold; text-shadow: 1px 1px 2px rgba(0,0,0,0.4);">${turnText}</div>
                 <div style="font-size: 12px; margin-top: 3px; font-weight: bold; color: #fde047;">
-                    ${currentPlayerData.name || 'Jugador'} · 💰 €${playerMoney} · 🏅 ${playerFollowers} prestigio
+                    ${escapeHtmlMp(currentPlayerData.name || 'Jugador')} · 💰 €${playerMoney} · 🏅 ${playerFollowers} prestigio
                 </div>
                 <div style="background: rgba(0,0,0,0.22); padding: 4px 6px; border-radius: 5px; margin-top: 4px; font-size: 11px;">
                     <span>${actionText}</span>
@@ -2609,13 +3088,13 @@ function updatePlayersDisplay(players) {
         const player = players[playerId];
         const isOnline = isPlayerConnected(player, playerId);
         const status = isOnline ? '🟢' : '🔴';
-        const hostBadge = player.avatar === '👑' ? ' (Host)' : '';
+        const hostBadge = playerId === hostActualSala ? ' (Host)' : '';
         const avatar = player.avatar || '👤';
         const connectionLabel = isOnline ? '' : ' · desconectado';
         
         html += `
             <div class="player-item ${isOnline ? 'online' : 'offline'}">
-                ${status} ${avatar} ${player.name}${hostBadge}${connectionLabel}
+                ${status} ${escapeHtmlMp(avatar)} ${escapeHtmlMp(player.name)}${hostBadge}${connectionLabel}
             </div>
         `;
     });
@@ -2682,11 +3161,11 @@ window.copyRoomCode = function() {
 };
 
 // Salir de la sala
-window.leaveRoom = function() {
+
+window.leaveRoom = async function() {
     if (!intentionalRoomExit && !confirm('¿Salir de la sala? Te desconectarás de la partida.')) {
         return;
     }
-
     console.log('🚪 Saliendo de la sala...');
     intentionalRoomExit = true;
     historyGuardActive = false;
@@ -2694,71 +3173,258 @@ window.leaveRoom = function() {
     clearMultiplayerSession();
 
     if (roomRef && currentPlayerId) {
-        const playerRef = roomRef.child('players/' + currentPlayerId);
-        playerRef.onDisconnect().cancel();
-        playerRef.update({
-            connected: false,
-            voiceActive: false,
-            webcamActive: false,
-            lastSeen: firebase.database.ServerValue.TIMESTAMP
-        }).catch((error) => console.warn('No se pudo registrar la salida:', error));
+        const refSala = roomRef;
+        const miId = currentPlayerId;
+        const eraHost = isHost;
+        try {
+            refSala.child('players/' + miId).onDisconnect().cancel();
+            const snap = await refSala.once('value');
+            const sala = snap.val() || {};
+            const enLobby = sala.gameState !== 'playing';
+            if (enLobby) {
+                // En lobby se borra el jugador (no cuenta como fantasma)
+                // y el host pasa al siguiente conectado
+                await refSala.transaction(actual => {
+                    if (!actual) return actual;
+                    if (actual.players) delete actual.players[miId];
+                    if (actual.host === miId) {
+                        const restantes = Object.keys(actual.players || {})
+                            .filter(id => actual.players[id].connected !== false && !actual.players[id].left)
+                            .sort((a, b) => (actual.players[a].joinedAt || 0) - (actual.players[b].joinedAt || 0));
+                        actual.host = restantes.length ? restantes[0] : null;
+                    }
+                    return actual;
+                });
+            } else {
+                // En partida queda marcado como abandonado: el host
+                // heredará si hace falta y su turno se saltará
+                await refSala.child('players/' + miId).update({
+                    connected: false,
+                    left: true,
+                    voiceActive: false,
+                    webcamActive: false,
+                    lastSeen: firebase.database.ServerValue.TIMESTAMP
+                });
+                if (eraHost) {
+                    const sucesor = sucesorHost(playersOnline);
+                    if (sucesor && sucesor !== miId) {
+                        await refSala.child('host').set(sucesor);
+                    }
+                }
+            }
+        } catch (error) {
+            console.warn('No se pudo registrar la salida:', error);
+        }
     }
-    
-    // Limpiar audio
+
     if (voiceStream) {
         voiceStream.getTracks().forEach(track => track.stop());
         voiceStream = null;
     }
-    
-    // Limpiar video
     if (videoStream) {
         videoStream.getTracks().forEach(track => track.stop());
         videoStream = null;
     }
-    
     removeLocalVideoElement();
-    
     cleanupListeners();
-    
+
     currentRoomCode = null;
     currentPlayerId = null;
     currentPlayerName = null;
     isHost = false;
+    hostActualSala = null;
     playersOnline = {};
     isMyTurn = false;
     roomRef = null;
     voiceChatConnected = false;
     voiceChatMuted = false;
     videoChatConnected = false;
-    
+
     showMultiplayerScreen();
     sessionRestoreAttempted = false;
-    setTimeout(() => {
-        intentionalRoomExit = false;
-    }, 0);
-    
+    setTimeout(() => { intentionalRoomExit = false; }, 0);
     console.log('✅ Sala abandonada exitosamente');
 };
+
+
+// ===== Estado extra sincronizado (antes solo local y se perdía) =====
+// Cartas guardadas, protecciones, deudas, bancarrotas, dobles, carta/renta
+// pendiente y subasta viajan en gameData.estadoExtra en cada acción.
+function estadoExtraActual() {
+    const renta = window.rentaPendiente;
+    return {
+        doblesConsecutivos: window.doblesConsecutivos || 0,
+        debeSeguitTirando: Boolean(window.debeSeguitTirando),
+        lastRoll: window.lastRoll || 0,
+        cartaPendiente: window.cartaPendiente || null,
+        tipoCartaPendiente: window.tipoCartaPendiente || null,
+        jugadorCartaPendiente: window.jugadorCartaPendiente || null,
+        rentaPendiente: renta ? {
+            playerId: renta.player ? renta.player.id : null,
+            ownerId: renta.owner ? renta.owner.id : null,
+            posicion: window.boardCells ? window.boardCells.indexOf(renta.cellData) : -1,
+            rent: renta.rent || 0
+        } : null,
+        cartasEspecialesGuardadas: window.cartasEspecialesGuardadas || {},
+        proteccionesActivas: window.proteccionesActivas || {},
+        deudasPendientes: window.deudasPendientes || {},
+        contadorBancarrotas: window.contadorBancarrotas || {},
+        casasDisponibles: typeof window.casasDisponibles === 'number' ? window.casasDisponibles : 32,
+        hotelesDisponibles: typeof window.hotelesDisponibles === 'number' ? window.hotelesDisponibles : 12,
+        monopoliosActivos: window.monopoliosActivos || {},
+        intercambio: window.ofertaIntercambio || null,
+        controlTurnos: window.controlTurnos || null,
+        logros: (window.achievementsSystem && window.achievementsSystem.achievements)
+            ? window.achievementsSystem.achievements
+                .filter(a => a.completed)
+                .map(a => ({ id: a.id, playerId: a.playerId }))
+            : [],
+        logrosPorJugador: window.playerAchievements || {},
+        subasta: {
+            activa: Boolean(window.subastaActiva),
+            propiedad: (window.propiedadEnSubasta === undefined ? null : window.propiedadEnSubasta),
+            jugadores: window.jugadoresSubasta || [],
+            pujadorActual: window.pujadorActual || 0,
+            pujaActual: window.pujaActual || 0,
+            jugadorTurno: window.subastaJugadorTurno || null,
+            turnoActual: window.turnoSubastaActual || null
+        }
+    };
+}
+
+function aplicarEstadoExtra(extra) {
+    if (!extra || typeof extra !== 'object') return;
+    window.doblesConsecutivos = extra.doblesConsecutivos || 0;
+    window.debeSeguitTirando = Boolean(extra.debeSeguitTirando);
+    window.lastRoll = extra.lastRoll || 0;
+    window.cartaPendiente = extra.cartaPendiente || null;
+    window.tipoCartaPendiente = extra.tipoCartaPendiente || null;
+    window.jugadorCartaPendiente = extra.jugadorCartaPendiente || null;
+    window.cartasEspecialesGuardadas = extra.cartasEspecialesGuardadas || {};
+    window.proteccionesActivas = extra.proteccionesActivas || {};
+    window.deudasPendientes = extra.deudasPendientes || {};
+    window.contadorBancarrotas = extra.contadorBancarrotas || {};
+    if (typeof extra.casasDisponibles === 'number') window.casasDisponibles = extra.casasDisponibles;
+    if (typeof extra.hotelesDisponibles === 'number') window.hotelesDisponibles = extra.hotelesDisponibles;
+    if (extra.monopoliosActivos) window.monopoliosActivos = extra.monopoliosActivos;
+    window.ofertaIntercambio = extra.intercambio || null;
+    window.intercambioActivo = Boolean(window.ofertaIntercambio &&
+        window.ofertaIntercambio.estado === 'pendiente');
+    window.jugadorIntercambio1 = window.ofertaIntercambio ? window.ofertaIntercambio.de : null;
+    window.jugadorIntercambio2 = window.ofertaIntercambio ? window.ofertaIntercambio.para : null;
+    window.controlTurnos = extra.controlTurnos || null;
+    if (Array.isArray(extra.logros) && window.achievementsSystem) {
+        window.achievementsSystem.achievements.forEach(logro => {
+            const hecho = extra.logros.find(l => l.id === logro.id);
+            logro.completed = Boolean(hecho);
+            logro.playerId = hecho ? hecho.playerId : null;
+        });
+    }
+    if (extra.logrosPorJugador) window.playerAchievements = extra.logrosPorJugador;
+    if (typeof window.actualizarPopupIntercambioDesdeSync === 'function') {
+        window.actualizarPopupIntercambioDesdeSync();
+    }
+    programarCaducidadIntercambio();
+    if (extra.rentaPendiente && extra.rentaPendiente.posicion >= 0 &&
+        window.players && window.boardCells) {
+        window.rentaPendiente = {
+            player: window.players[extra.rentaPendiente.playerId - 1],
+            owner: window.players[extra.rentaPendiente.ownerId - 1],
+            cellData: window.boardCells[extra.rentaPendiente.posicion],
+            rent: extra.rentaPendiente.rent
+        };
+    } else {
+        window.rentaPendiente = null;
+    }
+    const subasta = extra.subasta || {};
+    window.subastaActiva = Boolean(subasta.activa);
+    window.propiedadEnSubasta = (subasta.propiedad === undefined ? null : subasta.propiedad);
+    window.jugadoresSubasta = subasta.jugadores || [];
+    window.pujadorActual = subasta.pujadorActual || 0;
+    window.pujaActual = subasta.pujaActual || 0;
+    window.subastaJugadorTurno = subasta.jugadorTurno || null;
+    window.turnoSubastaActual = subasta.turnoActual || null;
+    // Reflejar la subasta en todos los clientes: quien debe pujar ve el
+    // popup; el resto lo ve también para seguirla (botones según turno)
+    const popupSubasta = document.getElementById('popup-subasta');
+    if (window.subastaActiva && window.propiedadEnSubasta !== null &&
+        typeof window.mostrarPopupSubasta === 'function') {
+        window.mostrarPopupSubasta();
+        actualizarBotonesSubasta();
+    } else if (popupSubasta) {
+        popupSubasta.style.display = 'none';
+    }
+}
+
+// Si el destinatario no responde en 90 s, quien propuso cancela la
+// oferta automáticamente para que la partida no quede en pausa
+let caducidadIntercambioTimer = null;
+function programarCaducidadIntercambio() {
+    if (caducidadIntercambioTimer) {
+        clearTimeout(caducidadIntercambioTimer);
+        caducidadIntercambioTimer = null;
+    }
+    const oferta = window.ofertaIntercambio;
+    if (!oferta || oferta.estado !== 'pendiente' || !oferta.expiraEn) return;
+    if (typeof window.esActorLocalDe !== 'function' ||
+            !window.esActorLocalDe(oferta.de)) return;
+    const espera = Math.max(0, oferta.expiraEn - Date.now());
+    caducidadIntercambioTimer = setTimeout(() => {
+        caducidadIntercambioTimer = null;
+        const actual = window.ofertaIntercambio;
+        if (actual && actual.id === oferta.id && actual.estado === 'pendiente' &&
+                typeof window.cancelarIntercambio === 'function') {
+            window.cancelarIntercambio();
+        }
+    }, espera + 250);
+}
+
+// Solo puede pujar/pasar el jugador con turno de subasta en este cliente
+function esMiTurnoDeSubasta() {
+    if (!window.subastaActiva || !window.players) return false;
+    const enTurno = window.players[(window.turnoSubastaActual || 0) - 1];
+    if (!enTurno) return false;
+    // Si el pujador está controlado en su turno, puja su controlador
+    if (typeof window.esActorLocalDe === 'function') {
+        return window.esActorLocalDe(enTurno.id);
+    }
+    return enTurno.firebaseId === currentPlayerId;
+}
+
+function actualizarBotonesSubasta() {
+    const popup = document.getElementById('popup-subasta');
+    if (!popup) return;
+    const miTurno = esMiTurnoDeSubasta();
+    popup.querySelectorAll('button, input').forEach(el => {
+        el.disabled = !miTurno;
+        el.style.opacity = miTurno ? '1' : '0.5';
+    });
+}
 
 // Sincronizar estado completo del juego entre todos los jugadores
 function syncCompleteGameState(gameData) {
     if (!gameData || !gameData.gameStarted) return;
     
-    // Prevenir bucles de sincronización
+    // Si ya hay una sincronización en curso, encolar la más reciente
+    // en vez de descartarla (antes se perdían actualizaciones)
     if (window.syncInProgress) {
-        console.log('⏭️ Sincronización ya en progreso, saltando...');
+        window.syncPendiente = gameData;
         return;
     }
-    
     window.syncInProgress = true;
     
     console.log('🔄 === SINCRONIZANDO ESTADO COMPLETO ===');
     console.log('📊 Datos recibidos:', gameData);
     
-    // Liberar bloqueo después de un tiempo
+    // Liberar bloqueo y aplicar lo encolado, si lo hay
     setTimeout(() => {
         window.syncInProgress = false;
-    }, 1000);
+        if (window.syncPendiente) {
+            const pendiente = window.syncPendiente;
+            window.syncPendiente = null;
+            syncCompleteGameState(pendiente);
+        }
+    }, 300);
     
     try {
         // Actualizar variables globales del juego
@@ -2896,10 +3562,13 @@ function syncCompleteGameState(gameData) {
             }
         }
         
-        // Determinar si es mi turno con validación
+        // Estado extra: cartas, deudas, dobles, subasta, etc.
+        aplicarEstadoExtra(gameData.estadoExtra);
+
+        // Determinar si actúo yo (mi turno o turno que controlo)
         const currentPlayerData = window.players && window.players.length > 0 ? window.players[window.currentPlayer - 1] : null;
         const wasMyTurn = isMyTurn;
-        isMyTurn = currentPlayerData && currentPlayerData.firebaseId === currentPlayerId;
+        isMyTurn = calcularEsMiTurno();
         
         console.log('🎯 === ANÁLISIS DE TURNO ===');
         console.log('👤 Jugador actual (índice):', window.currentPlayer);
@@ -3004,88 +3673,171 @@ function syncCompleteGameState(gameData) {
         
     } catch (error) {
         console.error('❌ Error sincronizando estado:', error);
-        window.syncInProgress = false; // Liberar bloqueo en caso de error
-    } finally {
-        // Asegurar que el bloqueo se libere
-        setTimeout(() => {
-            window.syncInProgress = false;
-        }, 500);
     }
 }
 
 // Enviar acción de juego a Firebase para sincronizar
+
+let colaEnvioAcciones = Promise.resolve();
 async function sendGameAction(action, data = {}) {
-    console.log('📤 === ENVIANDO ACCIÓN ===');
-    console.log('🔄 Acción:', action);
-    console.log('📊 Datos:', data);
-    console.log('🏠 Sala:', currentRoomCode);
-    console.log('🎯 Es mi turno:', isMyTurn);
-    
-    if (!currentRoomCode || !roomRef) {
-        console.error('❌ No hay conexión a sala');
-        return;
-    }
-    
-    // Evitar envío durante sincronización para prevenir bucles
-    if (window.syncInProgress && action !== 'nextPlayer') {
-        console.log('⏭️ Saltando envío durante sincronización:', action);
-        return;
-    }
-    
-    // Para nextPlayer, permitir envío incluso si no es estrictamente mi turno
-    if (action !== 'nextPlayer' && !isMyTurn) {
+    if (!currentRoomCode || !roomRef) return;
+    // Permiso: mi turno (o turno que controlo), pasar turno, pujas de
+    // quien tiene turno de subasta, y respuestas de intercambio de quien
+    // propone o recibe la oferta aunque no sea su turno
+    const esAccionSubasta = ['realizarPuja', 'pasarSubasta', 'iniciarSubasta',
+        'finalizarSubasta'].includes(action);
+    const esAccionIntercambio = ['enviarOfertaIntercambio', 'aceptarIntercambio',
+        'rechazarIntercambio', 'cancelarIntercambio',
+        'cerrarIntercambioFinal'].includes(action);
+    const oferta = window.ofertaIntercambio;
+    const intercambioMeAfecta = Boolean(oferta &&
+        typeof window.esActorLocalDe === 'function' &&
+        (window.esActorLocalDe(oferta.de) || window.esActorLocalDe(oferta.para)));
+    if (action !== 'nextPlayer' && !isMyTurn &&
+        !(esAccionSubasta && (esMiTurnoDeSubasta() || window.subastaActiva)) &&
+        !(esAccionIntercambio && (intercambioMeAfecta || action === 'cerrarIntercambioFinal'))) {
         console.warn('⚠️ No es mi turno, no se puede enviar acción:', action);
         return;
     }
-    
+    if (!window.players || !Array.isArray(window.players)) return;
+
+    // Foto del estado en el momento de la acción (no al salir de la cola)
+    const foto = JSON.parse(JSON.stringify({
+        currentPlayer: window.currentPlayer || 1,
+        gameState: window.gameState || 'playing',
+        turnPhase: window.turnPhase || 'roll',
+        players: window.players,
+        boardCells: window.boardCells || [],
+        estadoExtra: estadoExtraActual(),
+        data: data || {}
+    }));
+    const refSala = roomRef;
+    const miId = currentPlayerId;
+    const miNombre = currentPlayerName;
+
+    // Cola serializada: ninguna acción se descarta por sincronización
+    colaEnvioAcciones = colaEnvioAcciones.then(async () => {
+        try {
+            await refSala.child('gameData').transaction(actual => {
+                const base = actual || {};
+                // Una foto obsoleta no debe resucitar ni borrar una oferta
+                // de intercambio o un control de turnos más recientes:
+                // se conserva la versión mayor de la base si la foto trae
+                // una anterior o ninguna (salvo cierre definitivo expreso)
+                const estadoExtraFinal = { ...(foto.estadoExtra || {}) };
+                ['intercambio', 'controlTurnos'].forEach(clave => {
+                    const enBase = base.estadoExtra && base.estadoExtra[clave];
+                    const enFoto = estadoExtraFinal[clave];
+                    if (!enBase) return;
+                    if (!enFoto) {
+                        if (!(clave === 'intercambio' &&
+                                action === 'cerrarIntercambioFinal')) {
+                            estadoExtraFinal[clave] = enBase;
+                        }
+                    } else if (enBase.id && enFoto.id && enBase.id !== enFoto.id) {
+                        if (enBase.estado === 'pendiente') {
+                            estadoExtraFinal[clave] = enBase;
+                        }
+                    } else if ((enBase.version || 0) > (enFoto.version || 0)) {
+                        estadoExtraFinal[clave] = enBase;
+                    }
+                });
+                return {
+                    ...base,
+                    currentPlayer: foto.currentPlayer,
+                    gameState: foto.gameState,
+                    turnPhase: foto.turnPhase,
+                    players: foto.players,
+                    boardCells: foto.boardCells.length ? foto.boardCells : (base.boardCells || []),
+                    estadoExtra: estadoExtraFinal,
+                    lastAction: {
+                        type: action,
+                        data: foto.data,
+                        instancia: instanciaCliente,
+                        playerId: miId,
+                        playerName: miNombre,
+                        timestamp: Date.now()
+                    },
+                    gameStarted: true,
+                    // Secuencia monótona: no depende del reloj de cada cliente
+                    syncSeq: (typeof base.syncSeq === 'number' ? base.syncSeq : 0) + 1,
+                    lastUpdate: Date.now()
+                };
+            });
+        } catch (error) {
+            console.error('❌ Error enviando acción:', action, error);
+        }
+    });
+    return colaEnvioAcciones;
+}
+
+
+// Hook para el motor: sincronizar la foto actual tras acciones que no
+// pasan el turno (efecto de carta con dobles, guardable antes de tirar,
+// bono de cárcel). Sin esto esos efectos solo vivían en este cliente.
+window.sincronizarAccionLocal = function () {
+    if (!currentRoomCode || !roomRef) return;
+    sendGameAction('sincronizarEstado', {});
+};
+
+// Tras recargar a mitad de turno, el popup de la casilla no existía en el
+// DOM nuevo y el turno quedaba colgado (fase action, dados bloqueados y
+// botón de pasar turno oculto). Se reconstruye el popup pendiente desde
+// el estado sincronizado, solo en el cliente que actúa por el jugador.
+function restaurarPopupPendiente() {
     try {
-        // Obtener estado actual del juego
-        const snapshot = await roomRef.child('gameData').once('value');
-        const currentGameData = snapshot.val() || {};
-        
-        console.log('📖 Estado actual obtenido:', {
-            currentPlayer: currentGameData.currentPlayer,
-            players: currentGameData.players?.length
-        });
-        
-        // Validar que tenemos datos básicos
-        if (!window.players || !Array.isArray(window.players)) {
-            console.error('❌ No hay jugadores válidos para sincronizar');
+        if (!window.players || !window.boardCells || window.gameState !== 'playing') return;
+        if (window.turnPhase !== 'action' || window.subastaActiva) return;
+        if (window.ofertaIntercambio && window.ofertaIntercambio.estado === 'pendiente') return;
+        const player = window.players[window.currentPlayer - 1];
+        if (!player || player.bankrupt) return;
+        if (typeof window.esActorLocalDe !== 'function' ||
+                !window.esActorLocalDe(player.id)) return;
+        const visible = id => {
+            const el = document.getElementById(id);
+            return el && getComputedStyle(el).display !== 'none';
+        };
+        if (['popup-opciones-casilla', 'popup-renta', 'popup-carta',
+             'popup-seleccion', 'popup-subasta'].some(visible)) return;
+        if (window.cartaPendiente && window.jugadorCartaPendiente === player.id) {
+            const positiveDeckName = (window.GAME_THEME && window.GAME_THEME.terms)
+                ? window.GAME_THEME.terms.deckPositiveName : 'BRISA DEL MAR';
+            document.getElementById('popup-carta-titulo').textContent =
+                window.tipoCartaPendiente || '';
+            document.getElementById('popup-carta-texto').textContent =
+                window.cartaPendiente;
+            document.getElementById('popup-carta-visual').className =
+                'carta-visual ' + (window.tipoCartaPendiente === positiveDeckName
+                    ? 'mentealfa' : 'realidad');
+            document.getElementById('popup-carta').style.display = 'flex';
+            document.getElementById('roll-btn').disabled = true;
             return;
         }
-        
-        // Crear datos actualizados
-        const updatedGameData = {
-            ...currentGameData,
-            currentPlayer: window.currentPlayer || 1,
-            gameState: window.gameState || 'playing',
-            turnPhase: window.turnPhase || 'roll',
-            players: [...window.players],
-            boardCells: window.boardCells ? [...window.boardCells] : currentGameData.boardCells || [],
-            lastAction: {
-                type: action,
-                data: data,
-                playerId: currentPlayerId,
-                playerName: currentPlayerName,
-                timestamp: Date.now()
-            },
-            gameStarted: true,
-            lastUpdate: Date.now()
-        };
-        
-        console.log('💾 === GUARDANDO ESTADO ===');
-        console.log('🎯 Jugador actual será:', updatedGameData.currentPlayer);
-        console.log('👥 Jugadores:', updatedGameData.players.length);
-        console.log('🎲 Fase:', updatedGameData.turnPhase);
-        
-        // Enviar a Firebase
-        await roomRef.child('gameData').set(updatedGameData);
-        
-        console.log('✅ === ACCIÓN ENVIADA EXITOSAMENTE ===');
-        
-    } catch (error) {
-        console.error('❌ === ERROR ENVIANDO ACCIÓN ===');
-        console.error('Error completo:', error);
+        if (window.rentaPendiente && window.rentaPendiente.player &&
+                window.rentaPendiente.player.id === player.id &&
+                typeof window.mostrarPopupRenta === 'function') {
+            window.mostrarPopupRenta(window.rentaPendiente.player,
+                window.rentaPendiente.owner, window.rentaPendiente.cellData,
+                window.rentaPendiente.rent);
+            return;
+        }
+        if (player.inJail && typeof window.mostrarOpcionesCarcel === 'function') {
+            window.mostrarOpcionesCarcel(player);
+            return;
+        }
+        const cellData = window.boardCells[player.position];
+        if (!cellData) return;
+        if ((cellData.type === 'property' || cellData.type === 'digital-station' ||
+                cellData.type === 'tax') &&
+                typeof window.handleLanding === 'function') {
+            // Re-resolver la casilla solo reabre su popup (comprar, renta,
+            // impuesto u opciones); ningún efecto se había aplicado aún
+            window.handleLanding(player.id, player.position);
+        } else if (typeof window.finalizarTurnoAutomatico === 'function') {
+            window.finalizarTurnoAutomatico(800);
+        }
+    } catch (e) {
+        console.warn('No se pudo restaurar el popup pendiente:', e);
     }
 }
 
@@ -3146,7 +3898,13 @@ function processGameAction(actionType, actionData) {
                 break;
                 
             case 'iniciarIntercambio':
+            case 'enviarOfertaIntercambio':
                 processTradeStartAction(actionData);
+                break;
+
+            case 'cancelarIntercambio':
+            case 'cerrarIntercambioFinal':
+                processTradeRejectAction(actionData);
                 break;
                 
             case 'aceptarIntercambio':
@@ -3252,7 +4010,7 @@ function processNextPlayerAction(actionData) {
         
         // Actualizar variable global isMyTurn
         const currentPlayerData = window.players && window.players[window.currentPlayer - 1];
-        const newIsMyTurn = currentPlayerData && currentPlayerData.firebaseId === currentPlayerId;
+        const newIsMyTurn = calcularEsMiTurno();
         
         console.log('🔄 Estado actualizado:');
         console.log('👤 Jugador actual:', window.currentPlayer);
@@ -3486,6 +4244,14 @@ function processAuctionEndAction(actionData) {
 // Procesar acción de intercambio
 function processTradeStartAction(actionData) {
     console.log('🔄 Procesando inicio de intercambio...');
+    if (typeof window.addLogEntry === 'function' && actionData && actionData.intercambio) {
+        const oferta = actionData.intercambio;
+        const de = window.players && window.players[oferta.de - 1];
+        const para = window.players && window.players[oferta.para - 1];
+        if (de && para) {
+            window.addLogEntry('🔄 ' + de.name + ' propone un intercambio a ' + para.name);
+        }
+    }
 }
 
 function processTradeAcceptAction(actionData) {
@@ -3594,7 +4360,7 @@ function showTurnNotification() {
     `;
     
     notification.innerHTML = `
-        <div style="font-size: 22px; margin-bottom: 6px;">🎲 <strong>¡TU TURNO, ${playerName.toUpperCase()}!</strong></div>
+        <div style="font-size: 22px; margin-bottom: 6px;">🎲 <strong>¡TU TURNO, ${escapeHtmlMp(String(playerName).toUpperCase())}!</strong></div>
         <div style="font-size: 14px; opacity: 0.95; margin-bottom: 12px;">Tira los dados para mover tu ficha</div>
         <button onclick="document.getElementById('turn-banner-notification')?.remove(); if(typeof rollDice==='function') rollDice();" 
                 style="background: #fde047; color: #111827; border: none; padding: 10px 22px; border-radius: 10px; font-size: 16px; font-weight: 900; cursor: pointer; box-shadow: 0 4px 12px rgba(0,0,0,0.25);">
@@ -3757,37 +4523,28 @@ function initializeGameVariables() {
 }
 
 // Configurar interceptores completos
+// Registro por interceptor: configurar parciales primero ya no impide
+// completar después, y reentrar a otra partida no re-envuelve nada
+const interceptoresHechos = new Set();
+function configurarInterceptor(nombre, fn) {
+    if (interceptoresHechos.has(nombre) || typeof fn !== 'function') return;
+    interceptoresHechos.add(nombre);
+    fn();
+}
 function setupCompleteInterceptors() {
     console.log('🎯 === CONFIGURANDO INTERCEPTORES COMPLETOS ===');
-    
-    // Interceptores principales
-    interceptRollDice();
-    interceptNextPlayer();
-    interceptMovePlayer();
-    
-    // Interceptores de propiedades
-    interceptBuyProperty();
-    interceptBuildConstruction();
-    
-    // Interceptores de cartas
-    interceptCardPopup();
-    
-    // Interceptores de popups y opciones
-    if (typeof interceptPopupFunctions === 'function') interceptPopupFunctions();
-    if (typeof interceptPropertyFunctions === 'function') interceptPropertyFunctions();
-    
-    // Interceptores de subastas
-    if (typeof interceptAuctionFunctions === 'function') interceptAuctionFunctions();
-    
-    // Interceptores de intercambio
-    if (typeof interceptTradingFunctions === 'function') interceptTradingFunctions();
-    
-    // Interceptores especiales
-    if (typeof interceptSpecialFunctions === 'function') interceptSpecialFunctions();
-    
-    // Interceptores de funciones críticas del sistema
-    interceptCriticalFunctions();
-    
+    configurarInterceptor('roll', interceptRollDice);
+    configurarInterceptor('next', interceptNextPlayer);
+    configurarInterceptor('move', interceptMovePlayer);
+    configurarInterceptor('buy', interceptBuyProperty);
+    configurarInterceptor('build', interceptBuildConstruction);
+    configurarInterceptor('card', interceptCardPopup);
+    configurarInterceptor('popup', typeof interceptPopupFunctions === 'function' ? interceptPopupFunctions : null);
+    configurarInterceptor('property', typeof interceptPropertyFunctions === 'function' ? interceptPropertyFunctions : null);
+    configurarInterceptor('auction', typeof interceptAuctionFunctions === 'function' ? interceptAuctionFunctions : null);
+    configurarInterceptor('trading', typeof interceptTradingFunctions === 'function' ? interceptTradingFunctions : null);
+    configurarInterceptor('special', typeof interceptSpecialFunctions === 'function' ? interceptSpecialFunctions : null);
+    configurarInterceptor('critical', interceptCriticalFunctions);
     console.log('✅ Todos los interceptores configurados');
 }
 
@@ -3921,6 +4678,8 @@ function interceptCriticalFunctions() {
         const originalHandleLanding = window.handleLanding;
         
         window.handleLanding = function(playerId, position) {
+            // Solo el cliente que actúa por ese jugador resuelve la casilla
+            if (currentRoomCode && playerId === window.currentPlayer && !calcularEsMiTurno()) return;
             console.log('📍 === INTERCEPTANDO HANDLE LANDING ===');
             console.log('👤 Jugador:', playerId);
             console.log('📍 Posición:', position);
@@ -3976,14 +4735,12 @@ function interceptCriticalFunctions() {
 // Configurar interceptores parciales (fallback)
 function setupPartialInterceptors() {
     console.log('⚠️ === CONFIGURANDO INTERCEPTORES PARCIALES ===');
-    
-    // Solo configurar los interceptores que estén disponibles
-    if (typeof window.rollDice === 'function') interceptRollDice();
-    if (typeof window.nextPlayer === 'function') interceptNextPlayer();
-    if (typeof window.movePlayer === 'function') interceptMovePlayer();
-    if (typeof window.buyProperty === 'function') interceptBuyProperty();
-    if (typeof window.buildConstruction === 'function') interceptBuildConstruction();
-    if (typeof window.aceptarCartaPopup === 'function' && typeof interceptCardPopup === 'function') interceptCardPopup();
+    if (typeof window.rollDice === 'function') configurarInterceptor('roll', interceptRollDice);
+    if (typeof window.nextPlayer === 'function') configurarInterceptor('next', interceptNextPlayer);
+    if (typeof window.movePlayer === 'function') configurarInterceptor('move', interceptMovePlayer);
+    if (typeof window.buyProperty === 'function') configurarInterceptor('buy', interceptBuyProperty);
+    if (typeof window.buildConstruction === 'function') configurarInterceptor('build', interceptBuildConstruction);
+    if (typeof window.aceptarCartaPopup === 'function') configurarInterceptor('card', interceptCardPopup);
     
     console.log('✅ Interceptores parciales configurados');
 }
@@ -4019,7 +4776,7 @@ function interceptRollDice() {
             }
             
             // Verificar que realmente es mi turno
-            const shouldBeMyTurn = currentPlayerData.firebaseId === currentPlayerId;
+            const shouldBeMyTurn = calcularEsMiTurno();
             console.log('🔍 Verificación de turno:');
             console.log('  🆔 Mi Firebase ID:', currentPlayerId);
             console.log('  🆔 Jugador actual Firebase ID:', currentPlayerData.firebaseId);
@@ -4139,6 +4896,7 @@ function interceptMovePlayer() {
         const originalMovePlayer = window.movePlayer;
         
         window.movePlayer = function(playerId, steps) {
+            if (currentRoomCode && playerId === window.currentPlayer && !calcularEsMiTurno()) return;
             console.log('🚶 === INTERCEPTANDO MOVEPLAYER ===');
             console.log('👤 Jugador:', playerId);
             console.log('👣 Pasos:', steps);
@@ -4219,7 +4977,7 @@ function interceptNextPlayer() {
             
             // Actualizar variable global isMyTurn
             const newCurrentPlayerData = window.players && window.players[window.currentPlayer - 1];
-            const newIsMyTurn = newCurrentPlayerData && newCurrentPlayerData.firebaseId === currentPlayerId;
+            const newIsMyTurn = calcularEsMiTurno();
             
             console.log('🔄 Nuevo estado de turno:');
             console.log('🎯 Era mi turno:', isMyTurn);
@@ -4485,7 +5243,7 @@ function updatePlayerDisplayFallback() {
             const player = window.players[window.currentPlayer - 1];
             playerInfo.innerHTML = `
                 <div style="background: #333; color: white; padding: 10px; border-radius: 8px; margin: 5px 0;">
-                    <strong>${player.name || `Jugador ${window.currentPlayer}`}</strong><br>
+                    <strong>${escapeHtmlMp(player.name || ('Jugador ' + window.currentPlayer))}</strong><br>
                     💰 €${player.money || 0}<br>
                     🏠 ${player.properties ? player.properties.length : 0} propiedades<br>
                     📍 Posición: ${player.position || 0}
@@ -4698,17 +5456,18 @@ window.forceTurnSync = function() {
         if (currentRoomCode && roomRef) {
             console.log('📤 Enviando datos actuales a Firebase...');
             
-            const gameData = {
+            // update() parcial: nunca borrar boardCells/estadoExtra
+            roomRef.child('gameData').update({
                 currentPlayer: window.currentPlayer || 1,
                 gameState: window.gameState || 'playing',
                 turnPhase: window.turnPhase || 'roll',
                 players: window.players || [],
+                boardCells: window.boardCells || [],
+                estadoExtra: estadoExtraActual(),
                 gameStarted: true,
                 lastUpdate: Date.now(),
                 forceSync: true
-            };
-            
-            roomRef.child('gameData').set(gameData);
+            });
             console.log('✅ Sincronización forzada enviada');
         } else {
             console.error('❌ No hay conexión a Firebase');
@@ -5422,7 +6181,10 @@ function interceptPropertyFunctions() {
 
     wrapSyncAction('pagarCarcel', 'pagarCarcel');
     wrapSyncAction('pagarCarcelDirecta', 'pagarCarcel');
-    wrapSyncAction('pasarTurnoCarcel', 'nextPlayer');
+    // OJO: no etiquetar como 'nextPlayer': al salir con dobles o al tercer
+    // intento el turno no pasa, y el eco de esa acción en el propio
+    // cliente cerraba el popup de la casilla recién abierta (turno colgado)
+    wrapSyncAction('pasarTurnoCarcel', 'pasarTurnoCarcel');
     wrapSyncAction('pagarRentaDirecta', 'pagarRenta');
     wrapSyncAction('comprarEstacionDigital', 'buyProperty');
     wrapSyncAction('pagarRentaEstacionDirecta', 'pagarRenta');
@@ -5432,85 +6194,68 @@ function interceptPropertyFunctions() {
     wrapSyncAction('usarSeguidores', 'buyProperty');
     wrapSyncAction('aplicarPerderPropiedad', 'buyProperty');
     wrapSyncAction('aplicarRobarPropiedad', 'buyProperty');
+    wrapSyncAction('hipotecarPropiedad', 'buyProperty');
+    wrapSyncAction('deshipotecarPropiedad', 'buyProperty');
+    wrapSyncAction('venderConstrucciones', 'buyProperty');
+    wrapSyncAction('usarCartaGuardada', 'usarCartaGuardada');
 }
 
 // Interceptar funciones de subasta
-function interceptAuctionFunctions() {
-    console.log('🔨 === CONFIGURANDO INTERCEPTORES DE SUBASTA ===');
-    
-    // Interceptar realizarPuja
-    if (typeof window.realizarPuja === 'function') {
-        const originalRealizarPuja = window.realizarPuja;
-        
-        window.realizarPuja = function() {
-            console.log('💰 === INTERCEPTANDO REALIZAR PUJA ===');
-            
-            console.log('✅ Ejecutando lógica original de realizarPuja...');
-            const result = originalRealizarPuja();
-            
-            setTimeout(() => {
-                console.log('📤 Enviando sincronización de realizarPuja...');
-                sendGameAction('realizarPuja', {
-                    currentPlayer: window.currentPlayer,
-                    playersData: window.players,
-                    pujaActual: window.pujaActual,
-                    pujadorActual: window.pujadorActual,
-                    jugadoresSubasta: window.jugadoresSubasta
-                });
-            }, 200);
-            
-            return result;
-        };
-        console.log('✅ realizarPuja interceptado');
-    }
-    
-    // Interceptar pasarSubasta
-    if (typeof window.pasarSubasta === 'function') {
-        const originalPasarSubasta = window.pasarSubasta;
-        
-        window.pasarSubasta = function() {
-            console.log('❌ === INTERCEPTANDO PASAR SUBASTA ===');
-            
-            console.log('✅ Ejecutando lógica original de pasarSubasta...');
-            const result = originalPasarSubasta();
-            
-            setTimeout(() => {
-                console.log('📤 Enviando sincronización de pasarSubasta...');
-                sendGameAction('pasarSubasta', {
-                    currentPlayer: window.currentPlayer,
-                    jugadoresSubasta: window.jugadoresSubasta,
-                    subastaActiva: window.subastaActiva
-                });
-            }, 200);
-            
-            return result;
-        };
-        console.log('✅ pasarSubasta interceptado');
-    }
-}
 
-// Interceptar funciones de intercambio
-function interceptTradingFunctions() {
-    console.log('🔄 === CONFIGURANDO INTERCEPTORES DE INTERCAMBIO ===');
-    
-    // Interceptar iniciarIntercambio
-    if (typeof window.iniciarIntercambio === 'function') {
-        const originalIniciarIntercambio = window.iniciarIntercambio;
-        
-        window.iniciarIntercambio = function() {
-            console.log('🔄 === INTERCEPTANDO INICIAR INTERCAMBIO ===');
-            console.log('🎯 Es mi turno:', isMyTurn);
-            
-            if (!isMyTurn) {
-                console.warn('❌ No es mi turno, no se puede iniciar intercambio');
+function interceptAuctionFunctions() {
+    const envolver = (nombre, accion, soloPujador) => {
+        if (typeof window[nombre] !== 'function' || window[nombre]._mpIntercepted) return;
+        const original = window[nombre];
+        const envuelta = function(...args) {
+            if (soloPujador && !esMiTurnoDeSubasta()) {
+                console.warn('❌ No es tu turno de pujar');
+                actualizarBotonesSubasta();
                 return;
             }
-            
-            console.log('✅ Ejecutando lógica original de iniciarIntercambio...');
-            return originalIniciarIntercambio();
+            const result = original.apply(this, args);
+            // Sin retardo: la foto de estado se captura al enviar
+            sendGameAction(accion, {
+                pujaActual: window.pujaActual,
+                pujadorActual: window.pujadorActual,
+                turnoSubastaActual: window.turnoSubastaActual,
+                subastaActiva: window.subastaActiva
+            });
+            actualizarBotonesSubasta();
+            return result;
         };
-        console.log('✅ iniciarIntercambio interceptado');
-    }
+        envuelta._mpIntercepted = true;
+        window[nombre] = envuelta;
+    };
+    envolver('iniciarSubasta', 'iniciarSubasta', false);
+    envolver('realizarPuja', 'realizarPuja', true);
+    envolver('pasarSubasta', 'pasarSubasta', true);
+    envolver('finalizarSubasta', 'finalizarSubasta', false);
+    console.log('✅ Subasta interceptada (inicio, puja, paso y fin)');
+}
+
+// Interceptar funciones de intercambio: cada cambio de la oferta se
+// sincroniza sin retardo (la foto se captura al enviar)
+function interceptTradingFunctions() {
+    const envolver = (nombre, accion) => {
+        if (typeof window[nombre] !== 'function' || window[nombre]._mpIntercepted) return;
+        const original = window[nombre];
+        const envuelta = function(...args) {
+            const result = original.apply(this, args);
+            sendGameAction(accion, {
+                intercambio: window.ofertaIntercambio || null
+            });
+            setTimeout(() => { updateControlsForTurn(); }, 100);
+            return result;
+        };
+        envuelta._mpIntercepted = true;
+        window[nombre] = envuelta;
+    };
+    envolver('enviarOfertaIntercambio', 'enviarOfertaIntercambio');
+    envolver('aceptarIntercambio', 'aceptarIntercambio');
+    envolver('rechazarIntercambio', 'rechazarIntercambio');
+    envolver('cancelarIntercambio', 'cancelarIntercambio');
+    envolver('cerrarIntercambioFinal', 'cerrarIntercambioFinal');
+    console.log('✅ Intercambio interceptado (oferta, aceptación, rechazo, cancelación)');
 }
 
 // Interceptar funciones especiales
@@ -5605,8 +6350,10 @@ function interceptPopupFunctions() {
             console.log('🏠 Casilla:', cellData);
             console.log('📍 Posición:', position);
             
-            // Solo mostrar opciones si es mi turno
-            if (player && player.firebaseId === currentPlayerId) {
+            // Solo mostrar opciones a quien actúa por ese jugador
+            // (él mismo o quien controla su turno)
+            if (player && typeof window.esActorLocalDe === 'function' &&
+                    window.esActorLocalDe(player.id)) {
                 console.log('✅ Es mi turno, mostrando opciones...');
                 return originalMostrarOpcionesCasilla(player, cellData, position);
             } else {
@@ -5617,6 +6364,21 @@ function interceptPopupFunctions() {
         };
         console.log('✅ mostrarOpcionesCasilla interceptado');
     }
+}
+
+// Si Firebase conectó antes de que este script definiera
+// updateConnectionStatus, el texto quedaba en «Conectando…» para siempre
+if (typeof isFirebaseConnected !== 'undefined' && isFirebaseConnected) {
+    updateConnectionStatus('🟢 Conectado a Firebase Online');
+}
+
+// Depuración/reparación solo con ?debug=1: en producción nadie debe
+// poder forzar turnos desde la consola del navegador
+if (new URLSearchParams(location.search).get('debug') !== '1') {
+    ['debugMultiplayer', 'debugTurns', 'debugTurnState', 'forceTurnSync',
+     'fixTurnSync', 'checkInterceptors', 'fixNextPlayer', 'fixDoubles',
+     'diagnoseFull', 'testMultiplayer', 'forceActivateMyTurn',
+     'forceClosePopups'].forEach(nombre => { delete window[nombre]; });
 }
 
 console.log('🎮 Multiplayer Firebase COMPLETO cargado');
