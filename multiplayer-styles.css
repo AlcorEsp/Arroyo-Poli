@@ -1388,7 +1388,7 @@
 .game-header,
 .multiplayer-screen,
 .lobby-screen {
-    background: linear-gradient(135deg, #073b4c 0%, #0f9faa 58%, #65d2d3 100%) !important;
+    background: linear-gradient(135deg, #073b4c 0%, #0b6e77 58%, #65d2d3 100%) !important;
 }
 
 .game-header h1,
@@ -1625,7 +1625,7 @@ body {
 }
 
 .game-sync-loading {
-    background: linear-gradient(135deg, #075985, #0f9faa);
+    background: linear-gradient(135deg, #075985, #0b6e77);
 }
 
 .game-sync-error {
@@ -1671,4 +1671,27 @@ body {
 .navigation-blocked-notice.visible {
     transform: translate(-50%, 0);
     opacity: 1;
+}
+/* ===== Accesibilidad (fase 2) ===== */
+/* Controles de webcam visibles también con foco y en táctil */
+.webcam-slot:focus-within .webcam-overlay { opacity: 1; }
+@media (hover: none) {
+    .webcam-overlay { opacity: 1; }
+}
+.webcam-controls button,
+.webcam-toggle {
+    min-height: 44px;
+    min-width: 44px;
+}
+button:focus-visible,
+input:focus-visible {
+    outline: 3px solid #f59e0b;
+    outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+    }
 }

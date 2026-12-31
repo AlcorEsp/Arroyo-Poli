@@ -2,14 +2,16 @@
 <html lang="es">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Arroyo-Poli · Benalmádena Multiplayer</title>
-    <link rel="stylesheet" href="styles.css?v=20261018c">
-    <link rel="stylesheet" href="multiplayer-styles.css?v=20261018c">
+    <link rel="stylesheet" href="styles.css?v=20261231b">
+    <link rel="stylesheet" href="multiplayer-styles.css?v=20261231b">
+    <link rel="stylesheet" href="visual.css?v=20261231c">
     
     <!-- Firebase SDK -->
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
     
     <!-- Configuración Firebase -->
     <script src="firebase-config.js"></script>
@@ -28,6 +30,7 @@
             <div class="option-card">
                 <h3>🎮 Crear Sala Online</h3>
                 <p>Crea una nueva partida online y comparte el código con tus amigos en cualquier parte del mundo</p>
+                <label class="visually-hidden" for="host-name">Tu nombre</label>
                 <input type="text" id="host-name" placeholder="Tu nombre" maxlength="15" value="">
                 <button class="multiplayer-btn" onclick="createRoom()">🚀 Crear Sala Online</button>
             </div>
@@ -35,7 +38,9 @@
             <div class="option-card">
                 <h3>🔗 Unirse a Sala Online</h3>
                 <p>Ingresa el código que te compartió tu amigo para unirte desde cualquier dispositivo</p>
+                <label class="visually-hidden" for="join-name">Tu nombre</label>
                 <input type="text" id="join-name" placeholder="Tu nombre" maxlength="15" value="">
+                <label class="visually-hidden" for="room-code">Código de sala</label>
                 <input type="text" id="room-code" placeholder="Código de sala (6 caracteres)" maxlength="6">
                 <button class="multiplayer-btn" onclick="joinRoom()">🌐 Unirse Online</button>
             </div>
@@ -135,7 +140,7 @@
                     <button id="next-btn" onclick="nextPlayer()" style="display: none !important;">⏭️ PASAR TURNO</button>
                     <button onclick="showPlayerProperties()">📊 PROPIEDADES</button>
                     <button onclick="mostrarCartasGuardadas()">🃏 MIS CARTAS</button>
-                    <button onclick="mostrarMenuSeguidores(currentPlayer)">📈 PRESTIGIO</button>
+                    <button onclick="mostrarMenuSeguidores()">📈 PRESTIGIO</button>
                     <button onclick="mostrarLogros()">🏆 LOGROS</button>
                     <button onclick="showRules()">📖 REGLAS</button>
                     <button onclick="leaveRoom()">🚪 SALIR SALA</button>
@@ -200,7 +205,7 @@
                         </div>
                     </div>
                 </div>
-                <div id="popup-carta">
+                <div id="popup-carta" role="dialog" aria-modal="true" aria-label="Carta">
                     <div class="carta-visual" id="popup-carta-visual">
                         <button class="cerrar" onclick="cerrarPopupCarta()">×</button>
                         <div class="titulo" id="popup-carta-titulo"></div>
@@ -210,7 +215,7 @@
                 </div>
                 
                 <!-- Popup de selección de objetos -->
-                <div id="popup-seleccion">
+                <div id="popup-seleccion" role="dialog" aria-modal="true" aria-label="Selecciona una opción">
                     <div class="seleccion-visual" id="popup-seleccion-visual">
                         <div class="seleccion-header">
                             <div class="seleccion-titulo" id="popup-seleccion-titulo">SELECCIONA OBJETO</div>
@@ -223,7 +228,7 @@
                 </div>
 
                 <!-- Popup de subasta -->
-                <div id="popup-subasta">
+                <div id="popup-subasta" role="dialog" aria-modal="true" aria-label="Subasta">
                     <div class="subasta-visual">
                         <div class="subasta-header">
                             <div class="subasta-titulo">🔨 SUBASTA</div>
@@ -233,8 +238,10 @@
                         <div class="subasta-info">
                             <div class="puja-actual">Puja actual: €<span id="puja-actual">0</span></div>
                             <div class="pujador-actual">Pujador: <span id="pujador-actual">-</span></div>
+                            <div class="turno-subasta">Turno de pujar: <span id="turno-subasta-actual">-</span></div>
                         </div>
                         <div class="subasta-controles">
+                            <label class="visually-hidden" for="nueva-puja">Tu puja en euros</label>
                             <input type="number" id="nueva-puja" placeholder="Tu puja" min="0" step="10">
                             <button onclick="realizarPuja()">💰 PUJAR</button>
                             <button onclick="pasarSubasta()">❌ PASAR</button>
@@ -245,36 +252,20 @@
 
                 <!-- Popup de intercambio -->
                 <div id="popup-intercambio">
-                    <div class="intercambio-visual">
+                    <div class="intercambio-visual" role="dialog" aria-modal="true" aria-labelledby="intercambio-titulo">
                         <div class="intercambio-header">
-                            <div class="intercambio-titulo">🔄 INTERCAMBIO</div>
+                            <div class="intercambio-titulo" id="intercambio-titulo">🔄 INTERCAMBIO</div>
                             <div class="intercambio-jugadores">
                                 <span id="jugador1-intercambio"></span> ↔ <span id="jugador2-intercambio"></span>
                             </div>
                         </div>
-                        <div class="intercambio-ofertas">
-                            <div class="oferta-lado">
-                                <h4>Tu oferta:</h4>
-                                <div id="oferta-jugador1"></div>
-                                <button onclick="añadirAOferta(1)">➕ Añadir</button>
-                            </div>
-                            <div class="oferta-lado">
-                                <h4>Su oferta:</h4>
-                                <div id="oferta-jugador2"></div>
-                                <button onclick="añadirAOferta(2)">➕ Añadir</button>
-                            </div>
-                        </div>
-                        <div class="intercambio-controles">
-                            <button onclick="enviarOfertaIntercambio()">📤 ENVIAR OFERTA</button>
-                            <button onclick="aceptarIntercambio()">✅ ACEPTAR</button>
-                            <button onclick="rechazarIntercambio()">❌ RECHAZAR</button>
-                            <button onclick="cerrarIntercambio()">🚪 CERRAR</button>
-                        </div>
+                        <div id="intercambio-contenido"></div>
+                        <div class="intercambio-controles" id="intercambio-controles"></div>
                     </div>
                 </div>
 
                 <!-- Popup de cartas guardadas -->
-                <div id="popup-cartas-guardadas">
+                <div id="popup-cartas-guardadas" role="dialog" aria-modal="true" aria-label="Mis cartas especiales">
                     <div class="cartas-visual">
                         <div class="cartas-header">
                             <div class="cartas-titulo">🃏 MIS CARTAS ESPECIALES</div>
@@ -287,7 +278,7 @@
                 </div>
 
                 <!-- Popup de opciones de casilla -->
-                <div id="popup-opciones-casilla">
+                <div id="popup-opciones-casilla" role="dialog" aria-modal="true" aria-label="Opciones de la casilla">
                     <div class="opciones-visual">
                         <div class="opciones-header">
                             <div class="opciones-titulo" id="opciones-titulo">OPCIONES DISPONIBLES</div>
@@ -301,7 +292,7 @@
                 </div>
 
                 <!-- Popup de pago de renta -->
-                <div id="popup-renta">
+                <div id="popup-renta" role="dialog" aria-modal="true" aria-label="Pago de renta">
                     <div class="renta-visual">
                         <div class="renta-header">
                             <div class="renta-titulo">💸 PAGO DE RENTA</div>
@@ -314,12 +305,25 @@
                         </div>
                         <div class="renta-controles">
                             <button id="pagar-renta-btn" onclick="pagarRentaDirecta()">💰 PAGAR RENTA</button>
+                            <button id="hipotecar-renta-btn" onclick="showPlayerProperties()" style="display: none;">🏦 HIPOTECAR / VENDER MEJORAS</button>
                         </div>
                     </div>
                 </div>
 
+                <!-- Popup de propiedades e hipotecas -->
+                <div id="popup-propiedades">
+                    <div class="propiedades-visual" role="dialog" aria-modal="true" aria-labelledby="propiedades-titulo">
+                        <div class="cartas-header">
+                            <div class="cartas-titulo" id="propiedades-titulo">📊 MIS PROPIEDADES</div>
+                            <button class="cerrar" onclick="cerrarPropiedades()" aria-label="Cerrar propiedades">×</button>
+                        </div>
+                        <div id="propiedades-resumen"></div>
+                        <div class="propiedades-lista" id="propiedades-lista"></div>
+                    </div>
+                </div>
+
                 <!-- Popup de seguidores -->
-                <div id="popup-seguidores">
+                <div id="popup-seguidores" role="dialog" aria-modal="true" aria-label="Prestigio">
                     <div class="seguidores-visual">
                         <div class="seguidores-header">
                             <div class="seguidores-titulo">📈 PRESTIGIO LOCAL</div>
@@ -333,7 +337,7 @@
                 </div>
 
                 <!-- Popup de logros -->
-                <div id="popup-logros">
+                <div id="popup-logros" role="dialog" aria-modal="true" aria-label="Logros">
                     <div class="logros-visual">
                         <div class="logros-header">
                             <div class="logros-titulo">🏆 LOGROS DE BENALMÁDENA</div>
@@ -374,22 +378,22 @@
                 </div>
                 
                 <div id="mazos-container">
-                    <div class="mazo-carta mazo-mentealfa" onclick="mostrarCartaMazo('mentealfa')">
-                        <div class="icon">🌊</div>
+                    <button type="button" class="mazo-carta mazo-mentealfa" onclick="mostrarCartaMazo('mentealfa')" aria-label="Mazo Brisa del Mar (solo se roba al caer en su casilla)">
+                        <span class="icon" aria-hidden="true">🌊</span>
                         BRISA DEL MAR
-                    </div>
-                    <div class="mazo-carta mazo-realidad" onclick="mostrarCartaMazo('realidad')">
-                        <div class="icon">🚧</div>
+                    </button>
+                    <button type="button" class="mazo-carta mazo-realidad" onclick="mostrarCartaMazo('realidad')" aria-label="Mazo Levante y Obras (solo se roba al caer en su casilla)">
+                        <span class="icon" aria-hidden="true">🚧</span>
                         LEVANTE Y OBRAS
-                    </div>
+                    </button>
                 </div>
             </div>
         </div>
     </div>
 
     <!-- Configuración de Temática, Motor del Juego y Sistema Multiplayer -->
-    <script src="theme-config.js?v=20261018c"></script>
-    <script src="monopollados.js?v=20261018c"></script>
-    <script src="multiplayer-firebase.js?v=20261018c"></script>
+    <script src="theme-config.js?v=20261231b"></script>
+    <script src="monopollados.js?v=20261231b"></script>
+    <script src="multiplayer-firebase.js?v=20261231b"></script>
 </body>
 </html>
