@@ -760,8 +760,23 @@ function buyProperty() {
 }
 
 function getParticipaciones(cellData) {
-    if (!cellData.shareOwners || typeof cellData.shareOwners !== 'object') {
+    // RTDB convierte las claves numéricas en array al leer ({1:25} vuelve
+    // como [null,25]) y elimina objetos vacíos: la representación única
+    // en cliente es objeto {jugadorId: porcentaje} con valores > 0
+    var bruto = cellData.shareOwners;
+    if (!bruto || typeof bruto !== 'object') {
         cellData.shareOwners = {};
+        return cellData.shareOwners;
+    }
+    if (Array.isArray(bruto) || Object.keys(bruto).some(function(id) {
+        return !(Number(bruto[id]) > 0);
+    })) {
+        var normalizado = {};
+        Object.keys(bruto).forEach(function(id) {
+            var porcentaje = Number(bruto[id]) || 0;
+            if (porcentaje > 0) normalizado[id] = porcentaje;
+        });
+        cellData.shareOwners = normalizado;
     }
     return cellData.shareOwners;
 }
@@ -1862,7 +1877,8 @@ function transferirPropiedadDirecta(desdeId, haciaId, posicion, opciones) {
     }
     if (desdeId) {
         var desde = players[desdeId - 1];
-        desde.properties = desde.properties.filter(function(p) { return p !== posicion; });
+        desde.properties = (Array.isArray(desde.properties) ? desde.properties : [])
+            .filter(function(p) { return p !== posicion; });
     }
     if (cellData.fractional) {
         var participaciones = getParticipaciones(cellData);
@@ -4108,13 +4124,51 @@ function leerLadoIntercambio(prefijo) {
     return { propiedades: propiedades, dinero: dinero, cartas: cartas };
 }
 
+// RTDB elimina los arrays vacíos al guardar: una oferta que vuelve de
+// Firebase puede traer ofrece/pide sin propiedades o sin cartas (p. ej.
+// ofrecer una propiedad a cambio de dinero: pide.propiedades no existe).
+// Sin normalizar, aceptar reventaba en pide.propiedades.forEach a mitad
+// de la ejecución (dinero y propiedad ya movidos en quien acepta, oferta
+// aún pendiente y sin sincronizar: el otro cliente quedaba bloqueado).
+function normalizarOfertaIntercambio(oferta) {
+    if (!oferta || typeof oferta !== 'object') return oferta;
+    ['ofrece', 'pide'].forEach(function(clave) {
+        var lado = oferta[clave];
+        if (!lado || typeof lado !== 'object') lado = {};
+        ['propiedades', 'cartas'].forEach(function(campo) {
+            var valor = lado[campo];
+            if (Array.isArray(valor)) {
+                lado[campo] = valor.filter(function(v) {
+                    return v !== null && v !== undefined;
+                });
+            } else if (valor && typeof valor === 'object') {
+                // Claves numéricas con huecos: RTDB lo devuelve como objeto
+                lado[campo] = Object.keys(valor)
+                    .sort(function(a, b) { return Number(a) - Number(b); })
+                    .map(function(k) { return valor[k]; })
+                    .filter(function(v) { return v !== null && v !== undefined; });
+            } else {
+                lado[campo] = [];
+            }
+        });
+        lado.propiedades = lado.propiedades.map(Number)
+            .filter(function(pos) { return Number.isInteger(pos); });
+        lado.dinero = Number.isInteger(lado.dinero) ? lado.dinero : 0;
+        oferta[clave] = lado;
+    });
+    return oferta;
+}
+
 function ladoVacioIntercambio(lado) {
-    return !lado.propiedades.length && !lado.cartas.length && !(lado.dinero > 0);
+    lado = lado || {};
+    return !(lado.propiedades || []).length && !(lado.cartas || []).length &&
+        !(lado.dinero > 0);
 }
 
 // Devuelve un mensaje de error o null si la oferta es ejecutable ahora
 function validarIntercambio(oferta) {
     if (!oferta) return 'No hay oferta';
+    normalizarOfertaIntercambio(oferta);
     var de = players[oferta.de - 1];
     var para = players[oferta.para - 1];
     if (!de || !para || de.id === para.id) return 'Jugadores no válidos';
@@ -4233,7 +4287,7 @@ function mostrarPopupIntercambio() {
         popup.style.display = 'none';
         return;
     }
-    var oferta = ofertaIntercambio;
+    var oferta = normalizarOfertaIntercambio(ofertaIntercambio);
     var de = players[oferta.de - 1];
     var para = players[oferta.para - 1];
     if (!de || !para) {
@@ -4315,7 +4369,7 @@ function resolverIntercambio(estado, motivo) {
 
 function aceptarIntercambio() {
     if (!intercambioPendiente() || !esActorLocalDe(ofertaIntercambio.para)) return;
-    var oferta = ofertaIntercambio;
+    var oferta = normalizarOfertaIntercambio(ofertaIntercambio);
     var error = validarIntercambio(oferta);
     if (error) {
         addLogEntry('🔄 Intercambio no ejecutado: ' + error);
@@ -4334,7 +4388,7 @@ function aceptarIntercambio() {
         transferirPropiedadDirecta(oferta.para, oferta.de, pos, { voluntario: true });
     });
     function moverCartas(desdeId, haciaId, cartaIds) {
-        if (!cartaIds.length) return;
+        if (!cartaIds || !cartaIds.length) return;
         var manoDesde = cartasEspecialesGuardadas[desdeId] || [];
         if (!cartasEspecialesGuardadas[haciaId]) cartasEspecialesGuardadas[haciaId] = [];
         cartaIds.forEach(function(cartaId) {

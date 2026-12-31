@@ -15,6 +15,7 @@ const firebaseGameId = (window.GAME_THEME && window.GAME_THEME.id) || 'arroyo-po
 const firebaseRoomsPath = 'rooms/';
 const multiplayerSessionKey = 'arroyo-poli-multiplayer-session-v1';
 let sessionRestoreAttempted = false;
+let generacionSesion = 0; // sube al crear/unirse/salir: invalida restauraciones en curso
 let historyGuardActive = false;
 let navigationGuardListenersBound = false;
 let intentionalRoomExit = false;
@@ -251,6 +252,7 @@ bindNavigationGuardListeners();
 async function restoreMultiplayerSession() {
     if (sessionRestoreAttempted || hasActiveMultiplayerSession()) return;
     sessionRestoreAttempted = true;
+    const generacionAlEmpezar = generacionSesion;
 
     let savedSession;
     try {
@@ -270,6 +272,7 @@ async function restoreMultiplayerSession() {
     // Duplicar la pestaña copia sessionStorage: si otra pestaña viva
     // responde por el mismo jugador, esta no restaura
     if (await otraPestanaConMiSesion(savedSession)) {
+        if (generacionSesion !== generacionAlEmpezar) return;
         sessionRestoreAttempted = false;
         if (typeof showMessage === 'function') {
             showMessage('⚠️ Ya tienes esta sala abierta en otra pestaña. Sigue allí o ciérrala y recarga.', 'warning');
@@ -280,6 +283,11 @@ async function restoreMultiplayerSession() {
     try {
         const restoredRoomRef = database.ref(firebaseRoomsPath + savedSession.roomCode);
         const snapshot = await restoredRoomRef.once('value');
+        // Mientras se leía la sala guardada, el jugador pudo crear o
+        // unirse a otra: esa sesión manda y esta restauración se descarta
+        if (generacionSesion !== generacionAlEmpezar || hasActiveMultiplayerSession()) {
+            return;
+        }
         const roomData = snapshot.val();
         const savedPlayer = roomData && roomData.players && roomData.players[savedSession.playerId];
 
@@ -382,6 +390,50 @@ async function aplicarColaIce(remotePlayerId, pc) {
         try { await pc.addIceCandidate(new RTCIceCandidate(candidato)); }
         catch (e) { /* candidato ya inválido tras renegociar */ }
     }
+}
+
+// RTDB transforma al guardar/leer: {1:25} vuelve como [null,25] y los
+// objetos/arrays vacíos desaparecen. Representación única en cliente:
+// participaciones como objeto {jugadorId: %} (>0) o ausentes si no hay,
+// y manos de cartas guardadas solo si tienen cartas. Se aplica al
+// recibir estado y antes de enviar la foto, para que emisor y receptor
+// converjan (el eco propio no se reaplica).
+function normalizarParticipacionesTablero(cells) {
+    if (!Array.isArray(cells)) return cells;
+    cells.forEach(cell => {
+        if (!cell || typeof cell !== 'object') return;
+        const bruto = cell.shareOwners;
+        if (!bruto || typeof bruto !== 'object') {
+            if ('shareOwners' in cell) delete cell.shareOwners;
+            return;
+        }
+        const normalizado = {};
+        Object.keys(bruto).forEach(id => {
+            const porcentaje = Number(bruto[id]) || 0;
+            if (porcentaje > 0) normalizado[id] = porcentaje;
+        });
+        if (Object.keys(normalizado).length) {
+            cell.shareOwners = normalizado;
+        } else {
+            delete cell.shareOwners;
+        }
+    });
+    return cells;
+}
+
+function normalizarCartasGuardadas(manos) {
+    if (!manos || typeof manos !== 'object') return {};
+    Object.keys(manos).forEach(id => {
+        const mano = manos[id];
+        const cartas = Array.isArray(mano) ? mano.filter(Boolean)
+            : (mano && typeof mano === 'object'
+                ? Object.keys(mano).sort((a, b) => Number(a) - Number(b))
+                    .map(k => mano[k]).filter(Boolean)
+                : []);
+        if (cartas.length) manos[id] = cartas;
+        else delete manos[id];
+    });
+    return manos;
 }
 
 // Normalizar array de jugadores recibido desde Firebase (Firebase elimina arrays vacíos [])
@@ -1176,6 +1228,7 @@ window.createRoom = async function() {
         return;
     }
     try {
+        generacionSesion++;
         cleanupListeners();
         currentPlayerId = await obtenerIdJugador();
         currentPlayerName = hostName;
@@ -1249,6 +1302,7 @@ window.joinRoom = async function() {
         return;
     }
     try {
+        generacionSesion++;
         cleanupListeners();
         roomRef = database.ref(firebaseRoomsPath + roomCode);
         const snapshot = await roomRef.once('value');
@@ -1288,7 +1342,16 @@ window.joinRoom = async function() {
         };
         // Transacción sobre la sala: revalida lobby y máximo en el momento
         // de escribir (dos uniones simultáneas ya no crean un 5º jugador)
+        // Firebase llama primero a la función con la estimación local
+        // (null si aún no hay caché): devolver undefined ahí aborta la
+        // transacción sin llegar al servidor. Se siembra con la foto ya
+        // leída; si el servidor confirma null, se aborta de verdad.
+        let estimacionLocal = true;
         const resultado = await roomRef.transaction(sala => {
+            if (!sala && estimacionLocal) {
+                estimacionLocal = false;
+                sala = JSON.parse(JSON.stringify(roomData));
+            }
             if (!sala || sala.gameId !== firebaseGameId || sala.gameState !== 'lobby') return;
             const jugadores = sala.players || {};
             const conectados = Object.keys(jugadores)
@@ -1412,7 +1475,12 @@ function comprobarTurnoAbandonado() {
     rescateTurnoTimer = setTimeout(async () => {
         rescateTurnoTimer = null;
         try {
+            let estimacionLocal = true;
             await roomRef.child('gameData').transaction(datos => {
+                if (!datos && estimacionLocal) {
+                    estimacionLocal = false;
+                    datos = JSON.parse(JSON.stringify(gameData));
+                }
                 if (!datos || !datos.gameStarted || !Array.isArray(datos.players)) return;
                 const actual = datos.players[(datos.currentPlayer || 1) - 1];
                 if (!actual || actual.firebaseId !== enTurno.firebaseId) return;
@@ -1667,7 +1735,12 @@ window.startMultiplayerGame = async function() {
         // Transacción: un segundo arranque no resetea la partida y se
         // revalidan los conectados en el momento de escribir
         let motivoArranque = '';
+        let estimacionLocal = true;
         const resultado = await roomRef.transaction(actual => {
+            if (!actual && estimacionLocal) {
+                estimacionLocal = false;
+                actual = JSON.parse(JSON.stringify(sala));
+            }
             if (!actual || actual.gameState !== 'lobby' || actual.host !== currentPlayerId) {
                 motivoArranque = 'ya-comenzo';
                 return;
@@ -2003,7 +2076,7 @@ function initializeRealGame() {
         if (window.latestFirebaseGameData &&
             Array.isArray(window.latestFirebaseGameData.boardCells) &&
             window.latestFirebaseGameData.boardCells.length) {
-            window.boardCells = JSON.parse(JSON.stringify(window.latestFirebaseGameData.boardCells));
+            window.boardCells = normalizarParticipacionesTablero(JSON.parse(JSON.stringify(window.latestFirebaseGameData.boardCells)));
         }
         
         // Inicializar arrays y objetos para evitar errores de undefined
@@ -2153,7 +2226,7 @@ async function loadGameStateFromFirebase() {
             // Restaurar estado del tablero con propiedades compradas
             if (gameData.boardCells && gameData.boardCells.length > 0) {
                 console.log('🏠 Restaurando estado del tablero...');
-                window.boardCells = gameData.boardCells;
+                window.boardCells = normalizarParticipacionesTablero(gameData.boardCells);
                 
                 // Contar propiedades compradas
                 const propertiesOwned = gameData.boardCells.filter(cell => cell && cell.owner).length;
@@ -3167,6 +3240,7 @@ window.leaveRoom = async function() {
         return;
     }
     console.log('🚪 Saliendo de la sala...');
+    generacionSesion++;
     intentionalRoomExit = true;
     historyGuardActive = false;
     stopPresenceHeartbeat();
@@ -3183,18 +3257,40 @@ window.leaveRoom = async function() {
             const enLobby = sala.gameState !== 'playing';
             if (enLobby) {
                 // En lobby se borra el jugador (no cuenta como fantasma)
-                // y el host pasa al siguiente conectado
-                await refSala.transaction(actual => {
-                    if (!actual) return actual;
+                // y el host pasa al siguiente conectado. La estimación
+                // local de la transacción puede ser null (sin caché de la
+                // sala completa): se siembra con la foto leída y, si el
+                // servidor confirma que no hay sala, se aborta sin borrar.
+                const sucesor = sala.host === miId
+                    ? Object.keys(sala.players || {})
+                        .filter(id => id !== miId && sala.players[id] &&
+                            sala.players[id].connected !== false && !sala.players[id].left)
+                        .sort((a, b) => (sala.players[a].joinedAt || 0) - (sala.players[b].joinedAt || 0))[0] || null
+                    : null;
+                let estimacionLocal = true;
+                const resultadoSalida = await refSala.transaction(actual => {
+                    if (!actual && estimacionLocal) {
+                        estimacionLocal = false;
+                        actual = JSON.parse(JSON.stringify(sala));
+                    }
+                    if (!actual) return;
                     if (actual.players) delete actual.players[miId];
                     if (actual.host === miId) {
                         const restantes = Object.keys(actual.players || {})
-                            .filter(id => actual.players[id].connected !== false && !actual.players[id].left)
+                            .filter(id => actual.players[id] &&
+                                actual.players[id].connected !== false && !actual.players[id].left)
                             .sort((a, b) => (actual.players[a].joinedAt || 0) - (actual.players[b].joinedAt || 0));
                         actual.host = restantes.length ? restantes[0] : null;
                     }
                     return actual;
-                });
+                }).catch(() => null);
+                if (!resultadoSalida || !resultadoSalida.committed) {
+                    // Respaldo: actualización multipath (borrarme y pasar
+                    // el host) sin reescribir la sala entera
+                    const cambios = { ['players/' + miId]: null };
+                    if (sucesor) cambios.host = sucesor;
+                    await refSala.update(cambios);
+                }
             } else {
                 // En partida queda marcado como abandonado: el host
                 // heredará si hace falta y su turno se saltará
@@ -3206,7 +3302,9 @@ window.leaveRoom = async function() {
                     lastSeen: firebase.database.ServerValue.TIMESTAMP
                 });
                 if (eraHost) {
-                    const sucesor = sucesorHost(playersOnline);
+                    const sinMi = { ...playersOnline };
+                    delete sinMi[miId];
+                    const sucesor = sucesorHost(sinMi);
                     if (sucesor && sucesor !== miId) {
                         await refSala.child('host').set(sucesor);
                     }
@@ -3265,14 +3363,16 @@ function estadoExtraActual() {
             posicion: window.boardCells ? window.boardCells.indexOf(renta.cellData) : -1,
             rent: renta.rent || 0
         } : null,
-        cartasEspecialesGuardadas: window.cartasEspecialesGuardadas || {},
+        cartasEspecialesGuardadas: normalizarCartasGuardadas(window.cartasEspecialesGuardadas || {}),
         proteccionesActivas: window.proteccionesActivas || {},
         deudasPendientes: window.deudasPendientes || {},
         contadorBancarrotas: window.contadorBancarrotas || {},
         casasDisponibles: typeof window.casasDisponibles === 'number' ? window.casasDisponibles : 32,
         hotelesDisponibles: typeof window.hotelesDisponibles === 'number' ? window.hotelesDisponibles : 12,
         monopoliosActivos: window.monopoliosActivos || {},
-        intercambio: window.ofertaIntercambio || null,
+        intercambio: (typeof window.normalizarOfertaIntercambio === 'function'
+            ? window.normalizarOfertaIntercambio(window.ofertaIntercambio || null)
+            : (window.ofertaIntercambio || null)),
         controlTurnos: window.controlTurnos || null,
         logros: (window.achievementsSystem && window.achievementsSystem.achievements)
             ? window.achievementsSystem.achievements
@@ -3300,14 +3400,16 @@ function aplicarEstadoExtra(extra) {
     window.cartaPendiente = extra.cartaPendiente || null;
     window.tipoCartaPendiente = extra.tipoCartaPendiente || null;
     window.jugadorCartaPendiente = extra.jugadorCartaPendiente || null;
-    window.cartasEspecialesGuardadas = extra.cartasEspecialesGuardadas || {};
+    window.cartasEspecialesGuardadas = normalizarCartasGuardadas(extra.cartasEspecialesGuardadas || {});
     window.proteccionesActivas = extra.proteccionesActivas || {};
     window.deudasPendientes = extra.deudasPendientes || {};
     window.contadorBancarrotas = extra.contadorBancarrotas || {};
     if (typeof extra.casasDisponibles === 'number') window.casasDisponibles = extra.casasDisponibles;
     if (typeof extra.hotelesDisponibles === 'number') window.hotelesDisponibles = extra.hotelesDisponibles;
     if (extra.monopoliosActivos) window.monopoliosActivos = extra.monopoliosActivos;
-    window.ofertaIntercambio = extra.intercambio || null;
+    window.ofertaIntercambio = (typeof window.normalizarOfertaIntercambio === 'function'
+        ? window.normalizarOfertaIntercambio(extra.intercambio || null)
+        : (extra.intercambio || null));
     window.intercambioActivo = Boolean(window.ofertaIntercambio &&
         window.ofertaIntercambio.estado === 'pendiente');
     window.jugadorIntercambio1 = window.ofertaIntercambio ? window.ofertaIntercambio.de : null;
@@ -3553,7 +3655,7 @@ function syncCompleteGameState(gameData) {
         
         // Sincronizar tablero si existe
         if (gameData.boardCells && Array.isArray(gameData.boardCells) && gameData.boardCells.length > 0) {
-            window.boardCells = [...gameData.boardCells];
+            window.boardCells = normalizarParticipacionesTablero([...gameData.boardCells]);
             console.log('🎯 Tablero sincronizado:', window.boardCells.length, 'casillas');
             
             // Actualizar propiedades del tablero
@@ -3701,6 +3803,7 @@ async function sendGameAction(action, data = {}) {
     }
     if (!window.players || !Array.isArray(window.players)) return;
 
+    normalizarParticipacionesTablero(window.boardCells || []);
     // Foto del estado en el momento de la acción (no al salir de la cola)
     const foto = JSON.parse(JSON.stringify({
         currentPlayer: window.currentPlayer || 1,
@@ -4005,7 +4108,7 @@ function processNextPlayerAction(actionData) {
         
         // Actualizar casillas del tablero
         if (actionData.boardCells) {
-            window.boardCells = actionData.boardCells;
+            window.boardCells = normalizarParticipacionesTablero(actionData.boardCells);
         }
         
         // Actualizar variable global isMyTurn
@@ -4115,7 +4218,7 @@ function processBuyPropertyAction(actionData) {
     
     // Actualizar tablero si hay datos de la casilla
     if (actionData.position !== undefined && actionData.boardCells) {
-        window.boardCells = actionData.boardCells;
+        window.boardCells = normalizarParticipacionesTablero(actionData.boardCells);
         
         // Actualizar visualización de la casilla
         if (typeof window.updateCellDisplay === 'function') {
@@ -4137,7 +4240,7 @@ function processBuildConstructionAction(actionData) {
     
     // Actualizar tablero y construcciones
     if (actionData.boardCells) {
-        window.boardCells = actionData.boardCells;
+        window.boardCells = normalizarParticipacionesTablero(actionData.boardCells);
         
         // Actualizar todas las construcciones
         if (typeof window.updateAllConstructions === 'function') {
